@@ -178,7 +178,8 @@ def test_update_in_place_installs_files_integration_preserves_settings(tmp_path)
     result = subprocess.run(["bash", str(source / "update.sh")], capture_output=True,
                             text=True, env=env, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
-    assert '1.11.0' in result.stdout
+    from docforge import __version__
+    assert f'DocForge {__version__}' in result.stdout
     assert (app / "docforge" / "core.py").is_file()
     assert (app / "venv" / "bin" / "python").exists()
     assert settings.read_text(encoding="utf-8") == '{"accent":"mint"}'

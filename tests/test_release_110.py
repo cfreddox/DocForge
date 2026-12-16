@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_version_and_icons():
     from docforge import __version__
-    assert __version__ == '1.11.0'
+    import tomllib
+    assert __version__ == tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
     for name in ('docforge', 'docforge-zone'):
         svg = ROOT / 'assets' / (name + '.svg')
         png = ROOT / 'assets' / (name + '.png')

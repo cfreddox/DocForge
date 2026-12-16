@@ -307,7 +307,12 @@ try {
         }
         Say 'Running the complete post-update document conversion smoke test.'
         Run-Checked $VenvExe @((Join-Path $Target 'healthcheck.py'))
-        [IO.File]::WriteAllText((Join-Path $Target 'installed-version.txt'), '1.11.0', ([System.Text.UTF8Encoding]::new($false)))
+        Push-Location -LiteralPath $Target
+        try {
+            $installedVersion = (& $VenvExe -m docforge --version).Trim() -replace '^DocForge\s+', ''
+            if ($LASTEXITCODE -ne 0) { throw 'Installed version check failed.' }
+        } finally { Pop-Location }
+        [IO.File]::WriteAllText((Join-Path $Target 'installed-version.txt'), $installedVersion, ([System.Text.UTF8Encoding]::new($false)))
         Say ('Application verified. Recovery copy: ' + $backup)
     } catch {
         Say 'Update failed. Rolling back only files actually changed.'

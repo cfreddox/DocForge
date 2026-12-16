@@ -6,30 +6,34 @@ for complex layouts not representable by the lightweight built-in editor.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from io import BytesIO
+import shutil
+import tempfile
 from pathlib import Path
-import re
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
-from tkinter import font as tkfont
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+from docx.oxml import OxmlElement
 from docx.shared import Inches, Pt, RGBColor
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 from docx.table import Table
 from PIL import Image, ImageTk
 
-from .core import ConversionError
-from .word_workflow import make_editable_copy, export_edited_pdf, open_in_word_processor
+from .word_table import WordTable
+from .core import ConversionError, publish_file
+from .word_workflow import make_editable_copy, export_edited_pdf, open_in_word_processor, set_paragraph_text
 
-BG = '#16253b'
-PANEL = '#243851'
-INSET = '#365373'
-FG = '#f5f8ff'
-MUTED = '#c8d9ef'
-ACCENT = '#69a5ff'
+BG = '#f5f7fb'
+PANEL = '#ffffff'
+INSET = '#eef3fa'
+FG = '#202a39'
+MUTED = '#506174'
+ACCENT = '#2459a9'
 
 
 def _hex_rgb(value: str) -> RGBColor:
@@ -40,11 +44,19 @@ def _hex_rgb(value: str) -> RGBColor:
 class WordEditorFrame(tk.Frame):
     """Rich text, document structure and DOCX/PDF export with live styling."""
 
-    def __init__(self, parent, pdf: str | Path, *, existing_docx: Path | None = None):
+    def __init__(self, parent, pdf: str | Path, *, existing_docx: Path | None = None,
+                 embedded: bool = False):
         super().__init__(parent, bg=BG)
+        self.embedded = embedded
+        self._tables = {}
+        self._resize_after = None
+        self._paragraphs = {}
+        self._contents = {}
+        self._restyled = set()
         self.source = Path(pdf).resolve()
         self.working = existing_docx or make_editable_copy(self.source)
-        self._images: dict[str, tuple[bytes, str]] = {}
+        self._images = {}
+        self._links = {}
         self._image_refs: list[ImageTk.PhotoImage] = []
         self.modified = False
         self._known_mtime = None
@@ -55,98 +67,62 @@ class WordEditorFrame(tk.Frame):
         self._build()
         self._load_docx()
 
-    def _button(self, parent, text, command, *, primary=False, width=None):
-        btn = tk.Button(parent, text=text, command=command,
-                        bg=ACCENT if primary else INSET,
-                        fg='#0b203f' if primary else FG,
-                        activebackground='#9fc8ff' if primary else '#405d83',
-                        activeforeground='#0b203f' if primary else FG,
-                        borderwidth=0, relief='flat', padx=8, pady=7,
-                        cursor='hand2', font=('DejaVu Sans', 9, 'bold' if primary else 'normal'))
-        if width:
-            btn.configure(width=width)
-        btn.pack(side='left', padx=(0, 5))
+    def _button(self, parent, text, command, *, primary=False):
+        btn = tk.Button(parent,text=text,command=command,bg=ACCENT if primary else PANEL,
+                        fg='white' if primary else FG,activebackground=INSET,activeforeground=FG,
+                        bd=0,relief='flat',padx=8,pady=5,cursor='hand2',font=('TkDefaultFont',10))
+        btn.pack(side='left',padx=2)
         return btn
 
+    def populate_ribbon(self, ribbon, tab):
+        if tab == 'Главная':
+            for title,tag in [('Ж','bold'),('К','italic'),('Ч','underline')]:
+                self._button(ribbon,title,lambda t=tag:self._style(t))
+            for variable, choices, width, callback in (
+                (self.font_family, ['DejaVu Sans','Liberation Sans','Liberation Serif','Arial','Times New Roman'],
+                 15,lambda: self._style('family-'+self.font_family.get())),
+                (self.font_size, ['9','10','11','12','14','16','18','20','24','28','36'],
+                 4,lambda: self._style('size-'+self.font_size.get())),
+                (self.para_style, ['Обычный текст','Заголовок 1','Заголовок 2','Заголовок 3'],
+                 15,self._paragraph_style)):
+                box = ttk.Combobox(ribbon,width=width,textvariable=variable,values=choices,state='readonly')
+                box.pack(side='left',padx=3)
+                box.bind('<<ComboboxSelected>>',lambda _,fn=callback:fn())
+            self._button(ribbon,'• Список',lambda:self._prefix_lines('• '))
+            self._button(ribbon,'1. Список',lambda:self._prefix_lines('1. '))
+            self._button(ribbon,'Цвет…',self.choose_text_color)
+        elif tab == 'Вставка':
+            for title,action in [('Таблица',self.insert_table),('Изображение',self.insert_image),
+                                 ('Разрыв страницы',self.page_break)]:
+                self._button(ribbon,title,action)
+        elif tab == 'Страницы':
+            for title,tag in [('По левому краю','left'),('По центру','center'),('По правому краю','right')]:
+                self._button(ribbon,title,lambda a=tag:self._style('align-'+a))
+            self._button(ribbon,'Разрыв страницы',self.page_break)
+        else:
+            for title,action in [('Отменить',self.undo),('Вернуть',self.redo),
+                                 ('Найти и заменить…',self.find_replace),('Сохранить DOCX…',self.save_copy)]:
+                self._button(ribbon,title,action)
+            self._button(ribbon,'Открыть в Word…',self.open_writer)
+            self._button(ribbon,'Обновить',self.reload_from_disk)
+            if not self.embedded:
+                self._button(ribbon,'Экспорт PDF',self.export_pdf)
+
     def _build(self):
-        self.configure(bg=BG)
-        nav = tk.Frame(self, bg=BG)
-        nav.pack(fill='x', padx=7, pady=(0, 7))
-        tk.Label(nav, text='Редактирование содержимого  /  DOCX', font=('DejaVu Sans', 12, 'bold'),
-                 bg=BG, fg=FG).pack(side='left')
-        self._button(nav, 'Сохранить DOCX', self.save_docx, primary=True)
-        self._button(nav, 'Экспорт PDF', self.export_pdf, primary=True)
-        self._button(nav, 'Открыть DOCX во внешнем редакторе', self.open_writer)
-        self._button(nav, 'Обновить из DOCX', self.reload_from_disk)
-
-        tabs = tk.Frame(self, bg=PANEL)
-        tabs.pack(fill='x', padx=5)
-        tk.Label(tabs, text='ГЛАВНАЯ    ВСТАВКА    МАКЕТ    ПРАВКА', bg=PANEL, fg=FG,
-                 font=('DejaVu Sans', 9, 'bold'), pady=5).pack(anchor='w', padx=13)
-        ribbon = tk.Frame(self, bg=PANEL)
-        ribbon.pack(fill='x', padx=5, pady=(0, 5))
-        self._button(ribbon, 'Ж', lambda: self._style('bold'))
-        self._button(ribbon, 'К', lambda: self._style('italic'))
-        self._button(ribbon, 'Ч̲', lambda: self._style('underline'))
-        fam = ttk.Combobox(ribbon, width=13, textvariable=self.font_family,
-                           values=['DejaVu Sans','Liberation Sans','Liberation Serif','Arial','Times New Roman'],
-                           state='readonly')
-        fam.pack(side='left', padx=(5, 3))
-        fam.bind('<<ComboboxSelected>>', lambda _: self._style('family-' + self.font_family.get()))
-        size = ttk.Combobox(ribbon, width=4, textvariable=self.font_size,
-                            values=['9','10','11','12','14','16','18','20','24','28','36'], state='readonly')
-        size.pack(side='left', padx=(0, 8))
-        size.bind('<<ComboboxSelected>>', lambda _: self._style('size-' + self.font_size.get()))
-        style = ttk.Combobox(ribbon, width=18, textvariable=self.para_style,
-                             values=['Обычный текст','Заголовок 1','Заголовок 2','Заголовок 3'], state='readonly')
-        style.pack(side='left', padx=(0, 5))
-        style.bind('<<ComboboxSelected>>', lambda _: self._paragraph_style())
-        self._button(ribbon, '• Список', lambda: self._prefix_lines('• '))
-        self._button(ribbon, '1. Список', lambda: self._prefix_lines('1. '))
-        self._button(ribbon, '↶', self.undo)
-        self._button(ribbon, '↷', self.redo)
-        inserts = tk.Frame(self, bg=PANEL)
-        inserts.pack(fill='x', padx=5, pady=(0, 5))
-        for text, callback in [
-            ('Выравн.: слева', lambda: self._style('align-left')),
-            ('По центру', lambda: self._style('align-center')),
-            ('Справа', lambda: self._style('align-right')),
-            ('Таблица', self.insert_table),
-            ('Изображение', self.insert_image),
-            ('Разрыв страницы', self.page_break),
-            ('Найти / заменить', self.find_replace),
-        ]:
-            self._button(inserts, text, callback)
-
-        body = tk.Frame(self, bg=BG)
-        body.pack(fill='both', expand=True, padx=5, pady=(2, 4))
-        left = tk.Frame(body, bg=PANEL, width=154)
-        left.pack(side='left', fill='y', padx=(0, 8))
-        left.pack_propagate(False)
-        tk.Label(left, text='ДОКУМЕНТ', font=('DejaVu Sans', 10,'bold'),
-                 bg=PANEL, fg=FG, pady=13).pack(anchor='w', padx=12)
-        self._info_label = tk.Label(left, text=f'Исходный PDF:\n{self.source.name}\n\nРабочая копия:\n{self.working.name}',
-                                    bg=PANEL, fg=MUTED, justify='left', wraplength=139,
-                                    font=('DejaVu Sans', 9))
-        self._info_label.pack(anchor='w', padx=12, pady=5)
-        tk.Label(left, text='Редактируется текст DOCX.\nСохранённый PDF\nсоздаётся заново.',
-                 bg=PANEL, fg=MUTED, wraplength=136, justify='left').pack(anchor='w', padx=12, pady=15)
-        self._button(left, 'Внешний DOCX-редактор', self.open_writer)
-        right = tk.Frame(body, bg=PANEL, width=184)
-        right.pack(side='right', fill='y', padx=(8, 0))
-        right.pack_propagate(False)
-        tk.Label(right,text='СВОЙСТВА ТЕКСТА', bg=PANEL,fg=FG,
-                 font=('DejaVu Sans',10,'bold')).pack(anchor='w', padx=10, pady=(12, 15))
-        tk.Label(right,text='Цвет текста',bg=PANEL,fg=MUTED).pack(anchor='w',padx=10)
-        colors = tk.Frame(right, bg=PANEL)
-        colors.pack(anchor='w',padx=10,pady=7)
-        for c in ['#172b49','#2468c8','#d83a61','#21986d','#9a50bf']:
-            tk.Button(colors,width=2,bg=c,relief='flat',bd=0,
-                      command=lambda x=c:self._style('color-'+x)).pack(side='left',padx=2)
-        tk.Label(right,text='Изменение содержания\nобновляет DOCX,\nа не исходный PDF.',bg=PANEL,
-                 fg=MUTED,justify='left',wraplength=165).pack(anchor='w', padx=10,pady=(20,5))
-        center = tk.Frame(body, bg='#39465d')
-        center.pack(side='left', fill='both', expand=True)
+        if not self.embedded:
+            nav = tk.Frame(self,bg=BG)
+            nav.pack(fill='x')
+            ribbon = tk.Frame(self,bg=PANEL,pady=5)
+            ribbon.pack(fill='x')
+            def tab(name):
+                for child in ribbon.winfo_children():
+                    child.destroy()
+                self.populate_ribbon(ribbon,name)
+            for name in ('Главная','Вставка','Страницы','Вид'):
+                self._button(nav,name,lambda t=name:tab(t))
+            tab('Главная')
+        center = tk.Frame(self,bg='#e7eaef')
+        center.pack(fill='both',expand=True)
         self.text = tk.Text(center, bg='#fffefd', fg='#1d2e4b', insertbackground='#1c4aa5',
                             selectbackground='#b5d2ff', selectforeground='#142c57',
                             wrap='word', undo=True, autoseparators=True, maxundo=120,
@@ -157,10 +133,13 @@ class WordEditorFrame(tk.Frame):
         self.text.pack(side='left', fill='both', expand=True, padx=20, pady=10)
         self.text.configure(yscrollcommand=yscroll.set)
         self.text.bind('<<Modified>>', self._on_modified)
+        self.text.bind('<Configure>', self._resize_tables)
+        self.text.bind('<Destroy>', self._cancel_table_resize)
         self.text.bind('<Control-b>', lambda e: (self._style('bold'),'break')[1])
         self.text.bind('<Control-i>', lambda e: (self._style('italic'),'break')[1])
         self.text.bind('<Control-u>', lambda e: (self._style('underline'),'break')[1])
-        self.text.bind('<Control-s>', lambda e: (self.save_docx(),'break')[1])
+        if not self.embedded:
+            self.text.bind('<Control-s>', lambda e: (self.save_docx(),'break')[1])
         self.text.bind('<Control-f>', lambda e: (self.find_replace(),'break')[1])
         for tag in ('bold','italic','underline'):
             cfg = {'underline':True} if tag == 'underline' else {
@@ -184,36 +163,82 @@ class WordEditorFrame(tk.Frame):
             self.modified = True
             self.text.edit_modified(False)
 
+    def working_stamp(self) -> int | None:
+        try:
+            return self.working.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    def _load_run(self, run, link):
+        styles = [link] if link else []
+        if run.bold:
+            styles.append('bold')
+        if run.italic:
+            styles.append('italic')
+        if run.underline:
+            styles.append('underline')
+        if run.font.size:
+            styles.append('size-'+str(round(run.font.size.pt)))
+        if run.font.name:
+            styles.append('family-'+run.font.name)
+        if run.font.color.rgb:
+            color = '#'+str(run.font.color.rgb)
+            self.text.tag_configure('color-'+color,foreground=color)
+            styles.append('color-'+color)
+        # A run can contain text both before and after the drawing.
+        for node in run._r:
+            if node.tag == qn('w:t'):
+                self.text.insert('end-1c', node.text or '', tuple(styles))
+            elif node.tag == qn('w:tab'):
+                self.text.insert('end-1c', '\t', tuple(styles))
+            elif node.tag == qn('w:noBreakHyphen'):
+                self.text.insert('end-1c', '‑', tuple(styles))
+            elif node.tag in (qn('w:br'), qn('w:cr')):
+                if node.get(qn('w:type')) == 'page':
+                    self.text.insert('end-1c', '\f', tuple(styles))
+                else:
+                    styles.append('soft-break')
+                    self.text.insert('end-1c', '\n', tuple(styles))
+                    styles.pop()
+            elif node.tag in (qn('w:drawing'), qn('w:pict'), qn('w:object')):
+                ids = node.xpath('.//a:blip/@r:embed') if node.tag == qn('w:drawing') else []
+                part = run.part.related_parts.get(ids[0]) if ids else None
+                self._insert_image_data(part.blob if part else b'', at='end-1c', drawing=node)
+
     def _load_docx(self):
-        document = Document(self.working)
+        # Read before modifying widgets. The in-memory template also lets us recover
+        # the user's open document if a working copy is moved or removed elsewhere.
+        stamp = self.working.stat().st_mtime_ns
+        data = self.working.read_bytes()
+        document = Document(BytesIO(data))
+        self._template = data
+        for table in self._tables.values():
+            table.destroy()
+        self._tables.clear()
+        self._paragraphs.clear()
+        self._contents.clear()
+        self._restyled.clear()
         self.text.delete('1.0','end')
         self._image_refs.clear()
         self._images.clear()
+        self._links.clear()
         for item in document.iter_inner_content():
             if isinstance(item, Table):
-                for row in item.rows:
-                    line = '| ' + ' | '.join(cell.text.replace('\n',' ') for cell in row.cells) + ' |\n'
-                    self.text.insert('end', line)
-                self.text.insert('end','\n')
+                self._table_widget(item,'end-1c')
+                self.text.insert('end-1c','\n')
                 continue
             if not isinstance(item, Paragraph):
                 continue
             start = self.text.index('end-1c')
-            for run in item.runs:
-                if run.text:
-                    styles = []
-                    if run.bold: styles.append('bold')
-                    if run.italic: styles.append('italic')
-                    if run.underline: styles.append('underline')
-                    # Keep original Word soft line breaks distinct from paragraph boundaries.
-                    if '\n' in run.text or '\v' in run.text:
-                        styles.append('soft-break')
-                    self.text.insert('end-1c',run.text.replace('\v', '\n'),tuple(styles))
-                for blip in run._element.xpath('.//a:blip'):
-                    rid = blip.get(qn('r:embed'))
-                    if rid and rid in item.part.related_parts:
-                        part = item.part.related_parts[rid]
-                        self._insert_image_data(part.blob, part.content_type, at='end-1c')
+            for content in item.iter_inner_content():
+                if isinstance(content, Run):
+                    self._load_run(content, None)
+                else:
+                    tag = 'link-'+str(len(self._links))
+                    self._links[tag] = dict(content._hyperlink.attrib)
+                    self.text.tag_configure(tag, foreground=ACCENT, underline=True)
+                    for run in content.runs:
+                        self._load_run(run, tag)
             end = self.text.index('end-1c')
             style = item.style.name if item.style is not None else ''
             if style.startswith('Heading'):
@@ -224,34 +249,64 @@ class WordEditorFrame(tk.Frame):
                 self.text.tag_add('align-center',start,end)
             elif item.alignment == WD_ALIGN_PARAGRAPH.RIGHT:
                 self.text.tag_add('align-right',start,end)
+            source_tag = 'source-'+str(len(self._paragraphs))
+            self._paragraphs[source_tag] = item
+            self._contents[source_tag] = self._content_key(start, end)
             self.text.insert('end-1c','\n')
+            self.text.tag_add(source_tag,start,'end-1c')
         self.text.edit_reset()
         self.modified=False
         self.text.edit_modified(False)
-        self._known_mtime = self.working.stat().st_mtime_ns
+        self._known_mtime = stamp
+
+    def _content_key(self, start, end):
+        # The identity and position of drawings and page breaks matter even
+        # when python-docx reports the same paragraph.text for both versions.
+        return ''.join(value if kind == 'text' else '\0'+value+'\0'
+                       for kind, value, _ in self.text.dump(start, end, text=True, image=True))
 
     def reload_from_disk(self):
-        if self.modified and not messagebox.askyesno('DocForge',
+        self.commit_cells()
+        if (self.modified or self.text.edit_modified()) and not messagebox.askyesno('DocForge',
                 'Есть несохранённые изменения. Загрузить DOCX с диска и потерять их?',parent=self):
             return
-        self._load_docx()
+        try:
+            self._load_docx()
+        except Exception as exc:
+            messagebox.showerror('Не удалось перечитать DOCX', str(exc), parent=self)
+            return
         self.status.config(text='Содержимое обновлено из DOCX')
 
-    def _insert_image_data(self, data: bytes, content_type: str = 'image/png', *, at: str = 'insert'):
+    def _insert_image_data(self, data: bytes, content_type: str = 'image/png', *,
+                           at: str = 'insert', drawing=None):
         try:
             with Image.open(BytesIO(data)) as im:
                 img = im.convert('RGBA')
+                if drawing is None and im.format not in ('PNG','JPEG','BMP','GIF','TIFF'):
+                    # python-docx cannot embed WebP directly.
+                    converted = BytesIO()
+                    img.save(converted, format='PNG')
+                    data = converted.getvalue()
                 img.thumbnail((410, 280), Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(img)
-            self._image_refs.append(photo)
-            name = self.text.image_create(at,image=photo,padx=3,pady=5)
-            self._images[name] = (data,content_type)
-            return name
         except (OSError, ValueError):
-            return None
+            if drawing is None:
+                raise ConversionError('Не удалось открыть выбранное изображение')
+            # Retain original vector objects even without a bitmap preview.
+            img = Image.new('RGB', (60, 36), '#d7e4f6')
+        photo = ImageTk.PhotoImage(img, master=self.text)
+        self._image_refs.append(photo)
+        name = self.text.image_create(at,image=photo,padx=3,pady=5)
+        self._images[name] = (data, drawing)
+        return name
+
+    def choose_text_color(self):
+        chosen = colorchooser.askcolor(self.font_color.get(),parent=self,title='Цвет текста')[1]
+        if chosen:
+            self.font_color.set(chosen)
+            self._style('color-'+chosen)
 
     def _style(self, tag: str):
-        if not self.text.tag_cget(tag,'font') and tag.startswith('color-'):
+        if tag.startswith('color-'):
             self.text.tag_configure(tag,foreground=tag[6:])
         try:
             start = self.text.index('sel.first')
@@ -259,7 +314,15 @@ class WordEditorFrame(tk.Frame):
         except tk.TclError:
             start = self.text.index('insert linestart')
             end = self.text.index('insert lineend')
-        if tag in self.text.tag_names(start):
+        self._restyled.update(t for t in self._paragraphs if self.text.tag_nextrange(t,start,end)
+                              or t in self.text.tag_names(start))
+        if tag.startswith(('align-', 'color-', 'family-', 'size-')):
+            prefix = tag.split('-', 1)[0]+'-'
+            for other in self.text.tag_names():
+                if other.startswith(prefix):
+                    self.text.tag_remove(other,start,end)
+            self.text.tag_add(tag,start,end)
+        elif tag in self.text.tag_names(start):
             self.text.tag_remove(tag,start,end)
         else:
             self.text.tag_add(tag,start,end)
@@ -269,6 +332,7 @@ class WordEditorFrame(tk.Frame):
     def _paragraph_style(self):
         tags={'Заголовок 1':'heading1','Заголовок 2':'heading2','Заголовок 3':'heading3'}
         selection = self.para_style.get()
+        self._restyled.update(t for t in self.text.tag_names('insert linestart') if t in self._paragraphs)
         for tag in ('heading1','heading2','heading3'):
             start=self.text.index('insert linestart')
             end=self.text.index('insert lineend')
@@ -284,7 +348,7 @@ class WordEditorFrame(tk.Frame):
         except tk.TclError:
             start = self.text.index('insert linestart')
             end = self.text.index('insert lineend')
-        count = int(self.text.count(start,end,'lines')[0])+1
+        count = int(end.split('.')[0]) - int(start.split('.')[0]) + 1
         line = start
         for n in range(count):
             if self.text.compare(line,'>=','end-1c'):
@@ -298,23 +362,52 @@ class WordEditorFrame(tk.Frame):
     def insert_image(self):
         path = filedialog.askopenfilename(parent=self, filetypes=[('Изображение','*.png *.jpg *.jpeg *.webp')])
         if path:
-            data=Path(path).read_bytes()
-            if self._insert_image_data(data):
+            try:
+                self._insert_image_data(Path(path).read_bytes())
                 self.modified=True
+            except (OSError, ConversionError) as exc:
+                messagebox.showerror('Вставка изображения', str(exc), parent=self)
 
     def insert_table(self):
         columns=simpledialog.askinteger('Таблица','Количество столбцов (2–8)',initialvalue=3,minvalue=2,maxvalue=8,parent=self)
         if columns is None: return
         rows=simpledialog.askinteger('Таблица','Количество строк (1–30)',initialvalue=3,minvalue=1,maxvalue=30,parent=self)
         if rows is None: return
-        lines=[]
-        for r in range(rows):
-            lines.append('| ' + ' | '.join(f'Ячейка {r+1}.{c+1}' for c in range(columns)) + ' |')
-        self.text.insert('insert','\n'+'\n'.join(lines)+'\n')
-        self.modified=True
+        table = Document().add_table(rows=rows,cols=columns)
+        table.style = 'Table Grid'
+        self.text.insert('insert','\n')
+        self._table_widget(table,'insert')
+        self.text.insert('insert','\n')
+        self.modified = True
+
+    def _table_widget(self, table, at):
+        widget = WordTable(self.text,table,lambda:setattr(self,'modified',True))
+        self.text.window_create(at,window=widget,pady=3)
+        self._tables[str(widget)] = widget
+
+    def _cancel_table_resize(self, _event):
+        if self._resize_after is not None:
+            self.text.after_cancel(self._resize_after)
+            self._resize_after = None
+
+    def _resize_tables(self, event):
+        self._cancel_table_resize(event)
+        if self._tables:
+            self._resize_after = self.text.after_idle(self._fit_tables)
+
+    def _fit_tables(self):
+        self._resize_after = None
+        for table in self._tables.values():
+            if table.winfo_exists():
+                table.draw()
+
+    def commit_cells(self):
+        for table in self._tables.values():
+            table.commit()
+
 
     def page_break(self):
-        self.text.insert('insert','\n\f\n')
+        self.text.insert('insert','\f')
         self.modified=True
 
     def find_replace(self):
@@ -322,13 +415,35 @@ class WordEditorFrame(tk.Frame):
         if not find: return
         repl=simpledialog.askstring('Заменить',f'Заменить «{find}» на:',parent=self)
         if repl is None: return
-        value=self.text.get('1.0','end-1c')
-        count=value.count(find)
+        positions = []
+        start = '1.0'
+        while True:
+            match = self.text.search(find,start,stopindex='end-1c',exact=True)
+            if not match:
+                break
+            end = self.text.index(f'{match}+{len(find)}c')
+            if not self.text.dump(match,end,image=True,window=True):
+                positions.append((match,end))
+            start = end
+        self.text.edit_separator()
+        for start,end in reversed(positions):
+            tags = tuple(t for t in self.text.tag_names(start) if t != 'sel')
+            self.text.replace(start,end,repl,tags)
+        self.text.edit_separator()
+        count = len(positions)
+        for _, name, _ in self.text.dump('1.0','end-1c',window=True):
+            widget = self._tables[name]
+            widget.commit()
+            for element in widget.table._tbl.xpath('.//w:p'):
+                paragraph = Paragraph(element,widget.table)
+                value = paragraph.text
+                if find in value:
+                    count += value.count(find)
+                    set_paragraph_text(paragraph,value.replace(find,repl))
+            widget.draw()
         if count:
-            self.text.delete('1.0','end')
-            self.text.insert('1.0',value.replace(find,repl))
-            self.modified=True
-        self.status.config(text=f'Заменено: {count}. При замене всего текста стили выделения сбрасываются.')
+            self.modified = True
+        self.status.config(text=f'Заменено совпадений: {count}')
 
     def undo(self):
         try:self.text.edit_undo()
@@ -339,20 +454,18 @@ class WordEditorFrame(tk.Frame):
 
     def _to_document(self) -> Document:
         """Save text/tags and embedded images to a genuine DOCX structure."""
-        document=Document()
-        # Keep page dimensions/margins from the generated working copy.
-        original=Document(self.working)
-        if original.sections:
-            src, dst=original.sections[0], document.sections[0]
-            for k in ('page_width','page_height','top_margin','bottom_margin','left_margin','right_margin'):
-                setattr(dst,k,getattr(src,k))
+        self.commit_cells()
+        document = Document(BytesIO(self._template))
+        body = document._element.body
+        for child in list(body):
+            if child.tag != qn('w:sectPr'):
+                body.remove(child)
         paragraph = document.add_paragraph()
         # Tk's explicit line boundaries must not acquire Word's default after-spacing.
         paragraph.paragraph_format.space_after = Pt(0)
         paragraph.paragraph_format.space_before = Pt(0)
         tag_stack: set[str] = set()
-        buffer = ''
-        current_runs: list[tuple[str,set[str]]] = []
+        skip_table_break = False
 
         def push_text(chunk: str):
             if not chunk:return
@@ -366,11 +479,38 @@ class WordEditorFrame(tk.Frame):
                     except (ValueError,TypeError):pass
                 if tag.startswith('family-'):run.font.name=tag[7:]
                 if tag.startswith('color-'):run.font.color.rgb=_hex_rgb(tag[6:])
+                if tag in self._links:
+                    link = OxmlElement('w:hyperlink')
+                    link.attrib.update(self._links[tag])
+                    paragraph._p.append(link)
+                    link.append(run._r)
 
         line_number=1
+        source_line=1
         def finish():
-            nonlocal paragraph, line_number
+            nonlocal paragraph, line_number, source_line
             line_tags = set(self.text.tag_names(f'{line_number}.0')) | tag_stack
+            source_tags = self.text.tag_names(f'{source_line}.0') + self.text.tag_names(f'{line_number}.end')
+            ref = next((t for t in source_tags if t in self._paragraphs), None)
+            if ref:
+                original = self._paragraphs[ref]
+                content = self._content_key(f'{source_line}.0', f'{line_number}.end')
+                before = self._contents[ref]
+                if ref not in self._restyled and content == before:
+                    clone = deepcopy(original._p)
+                    paragraph._p.getparent().replace(paragraph._p, clone)
+                    paragraph = Paragraph(clone, document)
+                    if '\n' in original.text and original.paragraph_format.space_after is None:
+                        paragraph.paragraph_format.space_after = Pt(0)
+                elif ref not in self._restyled and not any(mark in before+content for mark in ('\0', '\f')):
+                    clone = deepcopy(original._p)
+                    paragraph._p.getparent().replace(paragraph._p, clone)
+                    paragraph = Paragraph(clone, document)
+                    set_paragraph_text(paragraph,content)
+                elif original._p.pPr is not None:
+                    paragraph._p.replace(paragraph._p.pPr,deepcopy(original._p.pPr))
+                    if ref in self._restyled and original.style.name.startswith('Heading'):
+                        paragraph.style = 'Normal'
             for tag,level in (('heading1','Heading 1'),('heading2','Heading 2'),('heading3','Heading 3')):
                 if tag in line_tags:
                     paragraph.style=level
@@ -379,31 +519,51 @@ class WordEditorFrame(tk.Frame):
                 paragraph.alignment=WD_ALIGN_PARAGRAPH.CENTER
             elif 'align-right' in line_tags:
                 paragraph.alignment=WD_ALIGN_PARAGRAPH.RIGHT
+            elif 'align-left' in line_tags:
+                paragraph.alignment=WD_ALIGN_PARAGRAPH.LEFT
+            source_line = line_number+1
             paragraph = document.add_paragraph()
             paragraph.paragraph_format.space_after = Pt(0)
             paragraph.paragraph_format.space_before = Pt(0)
             line_number += 1
 
         # text.dump preserves selected character styles and embedded images.
-        tokens = self.text.dump('1.0','end-1c',text=True,tag=True,image=True)
+        tokens = self.text.dump('1.0','end-1c',text=True,tag=True,image=True,window=True)
         for kind,value,index in tokens:
             if kind == 'tagon':
                 tag_stack.add(value)
             elif kind == 'tagoff':
                 tag_stack.discard(value)
+            elif kind == 'window' and value in self._tables:
+                if paragraph.text or paragraph._p.xpath('.//a:blip'):
+                    finish()
+                paragraph._p.addprevious(deepcopy(self._tables[value].table._tbl))
+                skip_table_break = True
             elif kind == 'image':
-                record=self._images.get(value)
-                if record:
-                    try:paragraph.add_run().add_picture(BytesIO(record[0]),width=Inches(4.5))
-                    except (ValueError,OSError):pass
+                data,drawing = self._images[value]
+                run = paragraph.add_run()
+                if drawing is not None:
+                    run._r.append(deepcopy(drawing))
+                else:
+                    picture = run.add_picture(BytesIO(data))
+                    section = document.sections[-1]
+                    width = (section.page_width or Inches(8.5)) - (section.left_margin or 0) - (section.right_margin or 0)
+                    if picture.width > width > 0:
+                        picture.height = round(picture.height * width / picture.width)
+                        picture.width = width
             elif kind == 'text':
+                if skip_table_break and value.startswith('\n'):
+                    value = value[1:]
+                    line_number += 1
+                    source_line = line_number
+                skip_table_break = False
                 pieces=value.split('\n')
                 for n,piece in enumerate(pieces):
                     if '\f' in piece:
                         before, *after=piece.split('\f')
                         if before:push_text(before)
                         for remaining in after:
-                            document.add_page_break()
+                            paragraph.add_run().add_break(WD_BREAK.PAGE)
                             if remaining:push_text(remaining)
                     else:push_text(piece)
                     if n < len(pieces)-1:
@@ -412,8 +572,12 @@ class WordEditorFrame(tk.Frame):
                             line_number += 1
                         else:
                             finish()
+        # A user can delete the final newline. The final run still needs the
+        # same style and structure restoration as newline-terminated paragraphs.
+        if paragraph._p.xpath('./w:r | ./w:hyperlink'):
+            finish()
         # Remove only final empty paragraph (keep user blank lines).
-        if paragraph.text == '' and not paragraph._p.xpath('.//a:blip'):
+        if paragraph.text == '' and not paragraph._p.xpath('./w:r | ./w:hyperlink'):
             document._element.body.remove(paragraph._p)
         # Convert adjacent | a | b | rows into one actual multirow Word table.
         pending=[]
@@ -444,11 +608,21 @@ class WordEditorFrame(tk.Frame):
 
     def save_docx(self) -> Path | None:
         try:
-            if (self._known_mtime is not None and self.working.stat().st_mtime_ns != self._known_mtime):
-                raise ConversionError('DOCX изменён внешним редактором. Нажмите «Обновить из DOCX» перед сохранением из DocForge.')
-            document=self._to_document()
-            document.save(self.working)
+            self.commit_cells()
+            stamp = self.working_stamp()
+            if stamp is not None and stamp != self._known_mtime:
+                raise ConversionError('DOCX изменён внешним редактором. Выберите «Сохранить DOCX…» для отдельной копии или «Обновить» для загрузки файла с диска.')
+            if stamp is not None and not self.modified and not self.text.edit_modified():
+                return self.working
+            document = self._to_document()
+            with tempfile.TemporaryDirectory(dir=self.working.parent) as tmp:
+                staged = Path(tmp)/'working.docx'
+                document.save(staged)
+                if self.working_stamp() != stamp:
+                    raise ConversionError('Файл изменился во время сохранения. Сохраните изменения в отдельной копии.')
+                staged.replace(self.working)
             self._known_mtime=self.working.stat().st_mtime_ns
+            self.text.edit_modified(False)
             self.modified=False
             self.status.config(text=f'Сохранена редактируемая копия: {self.working.name}')
             return self.working
@@ -456,34 +630,59 @@ class WordEditorFrame(tk.Frame):
             messagebox.showerror('DocForge · DOCX',str(exc),parent=self)
             return None
 
+    def save_copy(self):
+        path = filedialog.asksaveasfilename(parent=self,defaultextension='.docx',
+            initialdir=self.source.parent,initialfile=self.source.stem+'_edited.docx',
+            filetypes=[('Документ Word','*.docx')],confirmoverwrite=False)
+        if not path:
+            return None
+        try:
+            self.commit_cells()
+            dest = Path(path)
+            if dest.suffix.lower() != '.docx':
+                raise ConversionError('Выберите файл с расширением .docx')
+            with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+                staged = Path(tmp)/'copy.docx'
+                if self.modified or self.text.edit_modified() or self.working_stamp() is None:
+                    self._to_document().save(staged)
+                else:
+                    shutil.copyfile(self.working,staged)
+                output = publish_file(staged,dest)
+            self.status.configure(text=f'Сохранено в {output}')
+            return output
+        except Exception as exc:
+            messagebox.showerror('Не удалось сохранить копию DOCX',str(exc),parent=self)
+            return None
+
     def export_pdf(self) -> Path | None:
         # An externally edited DOCX is authoritative until reloaded. Do not
         # silently overwrite Writer's changes from the stale in-app document.
-        changed_outside = (self._known_mtime is not None and
-                           self.working.stat().st_mtime_ns != self._known_mtime)
-        if changed_outside and self.modified:
-            messagebox.showerror('DOCX изменён вне DocForge',
-                'Содержимое изменено одновременно во внешнем редакторе и DocForge. Обновите редактор из DOCX или сохраните правки в другой файл.',parent=self)
-            return None
-        if (not changed_outside) and self.modified and self.save_docx() is None:
-            return None
         try:
+            self.commit_cells()
+            if self.modified or self.text.edit_modified() or self.working_stamp() is None:
+                if self.save_docx() is None:
+                    return None
             path=export_edited_pdf(self.working)
             self.status.config(text=f'Новый PDF: {path.name}')
-            messagebox.showinfo('DocForge · Готово', f'Создан новый PDF:\n{path}\n\nИсходный документ сохранён.',parent=self)
             return path
         except Exception as exc:
             messagebox.showerror('Не удалось экспортировать PDF',str(exc),parent=self)
             return None
 
     def open_writer(self):
-        if self.modified and self.save_docx() is None:return
+        self.commit_cells()
+        if self.embedded:
+            copy = self.save_copy()
+            if not copy:
+                return
+            self.working = copy
+            self._known_mtime = copy.stat().st_mtime_ns
+            self.modified = False
+            self.text.edit_modified(False)
+        elif self.modified and self.save_docx() is None:
+            return
         try:
             open_in_word_processor(self.working)
-            messagebox.showinfo('DocForge · DOCX',
-                'После редактирования во внешней программе сохраните DOCX.\n'
-                'Затем используйте «Экспорт PDF» в DocForge.\n\n'
-                'Если продолжите редактировать в DocForge, откройте редактор заново, чтобы обновить содержимое.',
-                parent=self)
+            self.status.configure(text='После сохранения во внешнем редакторе нажмите «Обновить».')
         except Exception as exc:
             messagebox.showerror('Редактор DOCX',str(exc),parent=self)

@@ -67,7 +67,11 @@ def test_windows_dependency_plan_uses_native_no_libreoffice():
     with patch.object(core, 'sys', SimpleNamespace(platform='win32')):
         assert core.needs('md','pdf') == ('pandoc', 'fitz')
         assert core.needs('txt','pdf') == ('pandoc', 'fitz')
-        assert core.needs('docx','pdf') == ('fitz','pandoc')
+        with patch('docforge.office_native.preferred_available', return_value=True):
+            assert core.needs('docx','pdf') == ('fitz',)
+        with patch('docforge.office_native.preferred_available', return_value=False), \
+                patch('docforge.word_layout.layout_available', return_value=False):
+            assert core.needs('docx','pdf') == ('fitz','pandoc')
         assert core.needs('pptx','pdf') == ('fitz', 'python-pptx')
         assert core.needs('xlsx','pdf') == ('fitz', 'openpyxl')
     with patch.object(core, 'sys', SimpleNamespace(platform='linux')):

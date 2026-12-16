@@ -4,6 +4,7 @@ from __future__ import annotations
 import html as html_lib
 from html.parser import HTMLParser
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, urlsplit
 
 SUPPORTED = {
     "pdf": ("md", "txt", "docx", "png", "jpg"),
@@ -23,15 +24,15 @@ SUPPORTED = {
     "html": ("pdf", "md", "docx", "txt", "odt", "epub"),
     "htm": ("pdf", "md", "docx", "txt", "odt", "epub"),
     "docx": ("pdf", "md", "txt", "html", "odt", "epub"),
-    "doc": (),  # Legacy binary Word: not supported without an office importer
+    "doc": ("pdf",),
     "odt": ("pdf", "docx", "md", "txt", "html"),
     "rtf": ("pdf", "docx", "odt", "txt"),
     "pptx": ("pdf",),
-    "ppt": (),  # Legacy binary PowerPoint
-    "odp": (),  # Requires an ODP drawing renderer
+    "ppt": ("pdf",),
+    "odp": ("pdf",),
     "xlsx": ("pdf", "csv"),
-    "xls": (),  # Legacy binary Excel
-    "ods": (),  # Requires a Calc-compatible layout engine
+    "xls": ("pdf",),
+    "ods": ("pdf",),
     "csv": ("pdf", "xlsx"),
     "epub": ("pdf", "md", "txt", "html", "docx"),
     "png": ("pdf", "jpg", "webp"),
@@ -47,11 +48,31 @@ OFFICE_TYPES = frozenset({"docx", "doc", "odt", "rtf", "pptx", "ppt", "odp", "xl
 PANDOC_TYPES = frozenset({"md", "markdown", "txt", "html", "htm", "docx", "odt", "rtf", "epub"})
 EXT_ALIASES = {"jpeg": "jpg", "markdown": "md", "htm": "html", "tif": "tiff"}
 IMAGE_DEST = frozenset({"png", "jpg", "webp"})
+LAYOUT_INPUTS = frozenset({"doc", "ppt", "xls", "odp", "ods"})
 LO_FILTER = {"pdf": "pdf", "docx": "docx", "odt": "odt", "pptx": "pptx", "odp": "odp", "xlsx": "xlsx", "ods": "ods", "csv": "csv", "txt": "txt"}
 
 
 class ConversionError(RuntimeError):
     """A readable failure to show in the GUI or CLI."""
+
+
+class BatchConversionError(ConversionError):
+    def __init__(self, outputs, errors):
+        self.outputs = outputs
+        super().__init__(f'Преобразовано {len(outputs)} из {len(outputs) + len(errors)}.\n' +
+                         '\n'.join(errors))
+
+
+def convert_batch(paths, target: str, out_dir: str | Path | None = None) -> list[Path]:
+    outputs, errors = [], []
+    for path in paths:
+        try:
+            outputs.append(convert(path, target, out_dir))
+        except Exception as exc:
+            errors.append(f'{Path(path).name} — {exc}')
+    if errors:
+        raise BatchConversionError(outputs, errors)
+    return outputs
 
 
 def normalize_ext(ext: str) -> str:
@@ -75,8 +96,12 @@ def needs(source: str, target: str) -> tuple[str, ...]:
     if src in IMAGE_TYPES:
         return ("Pillow",)
     if dst == "pdf":
+        if src in LAYOUT_INPUTS:
+            return ("office-layout",)
         if src == "docx":
-            return ("fitz", "pandoc")  # fallback when native engine absent
+            from .office_native import preferred_available
+            from .word_layout import layout_available
+            return ("fitz",) if preferred_available() or layout_available(src) else ("fitz", "pandoc")
         if src == "pptx":
             return ("fitz", "python-pptx")
         if src in {"xlsx", "csv"}:
@@ -94,7 +119,11 @@ def missing_dependencies(source: str, target: str) -> list[str]:
                "python-pptx": "pptx", "openpyxl": "openpyxl"}
     missing = []
     for item in needs(source, target):
-        if item in modules:
+        if item == 'office-layout':
+            from .word_layout import layout_available
+            if not layout_available(normalize_ext(source)):
+                missing.append('Microsoft Word или LibreOffice' if normalize_ext(source) == 'doc' else 'LibreOffice')
+        elif item in modules:
             if importlib.util.find_spec(modules[item]) is None:
                 missing.append(item)
         elif not shutil.which(item):
@@ -121,13 +150,38 @@ def common_targets(paths: list[str | Path], only_available: bool = True) -> list
 
 
 def unique_path(path: Path, is_dir: bool = False) -> Path:
-    if not path.exists():
+    if not os.path.lexists(path):
         return path
     for i in range(2, 10001):
         candidate = path.with_name(f"{path.stem} ({i}){path.suffix}") if not is_dir else path.with_name(f"{path.name} ({i})")
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
     raise ConversionError("Слишком много файлов с совпадающими именами")
+
+
+def _reserve_path(requested: Path, *, directory: bool = False) -> Path:
+    while True:
+        destination = unique_path(requested, is_dir=directory)
+        try:
+            if directory:
+                destination.mkdir()
+            else:
+                with destination.open("xb"):
+                    pass
+            return destination
+        except FileExistsError:
+            continue
+
+
+def publish_file(staged: Path, requested: Path) -> Path:
+    """Reserve a unique name before atomically publishing a finished file."""
+    destination = _reserve_path(requested)
+    try:
+        staged.replace(destination)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    return destination
 
 
 def validate_input(path: str | Path, allowed: set[str] | None = None) -> Path:
@@ -149,7 +203,8 @@ def validate_input(path: str | Path, allowed: set[str] | None = None) -> Path:
 def run(command: list[str], *, cwd: Path | None = None, timeout: int = 240) -> None:
     try:
         proc = subprocess.run(command, cwd=str(cwd) if cwd else None, capture_output=True,
-                              text=True, errors="replace", timeout=timeout, check=False)
+                              encoding="utf-8", errors="replace", timeout=timeout, check=False,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except FileNotFoundError as exc:
         raise ConversionError(f"Не найдена программа: {command[0]}") from exc
     except subprocess.TimeoutExpired as exc:
@@ -255,12 +310,13 @@ def pandoc_to_html(source: Path, dialect: str | None = None) -> str:
     from_fmt = dialect or ({"md": "gfm", "markdown": "gfm", "htm": "html"}.get(source_ext(source)))
     cmd = ["pandoc", str(source), "-t", "html5", "--standalone", "--wrap=none",
            f"--resource-path={source.resolve().parent}"]
-    if source_ext(source) == "epub":
+    if source_ext(source) in {"epub", "odt", "rtf"}:
         cmd.append("--embed-resources")
     if from_fmt:
         cmd += ["-f", from_fmt]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False,
+        result = subprocess.run(cmd, capture_output=True, encoding='utf-8', timeout=120, check=False,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                                 cwd=str(source.resolve().parent))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ConversionError(f"Pandoc не выполнил преобразование: {exc}") from exc
@@ -297,17 +353,71 @@ def pandoc_convert(source: Path, target: str, destination: Path) -> None:
            f"--resource-path={source.resolve().parent}"]
     if source_ext(source) in {"md", "markdown"}:
         cmd += ["-f", "gfm"]
-    if target == "md":
-        cmd += ["-t", "gfm", "--wrap=none"]
-        # Extract referenced images instead of silently losing them.
-        if source_ext(source) in {"docx", "odt", "epub"}:
-            cmd += [f"--extract-media={destination.with_suffix('').name}_assets"]
-    elif target == "txt":
+    if target == "txt":
         cmd += ["-t", "plain", "--wrap=none"]
     elif target == "html":
         cmd += ["-t", "html5", "--standalone", "--embed-resources"]
-    run(cmd, cwd=source.parent)
+    run(cmd, cwd=destination.parent)
 
+
+def _media_targets(node):
+    """Yield the mutable URL/title pairs in Pandoc links and images."""
+    if isinstance(node, dict):
+        if node.get('t') in {'Image', 'Link'}:
+            yield node['t'], node['c'][2]
+        for value in node.values():
+            yield from _media_targets(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _media_targets(value)
+
+
+def _portable_markdown(source: Path, destination: Path) -> Path:
+    """Export a Markdown file with URL-encoded links to an adjacent asset folder."""
+    root = destination.parent.resolve()
+    html = source_ext(source) == 'html'
+    with tempfile.TemporaryDirectory(prefix='.docforge-media-', dir=root) as tmp:
+        work = Path(tmp)
+        tree = work / 'document.json'
+        command = ['pandoc', str(source.resolve()), '-t', 'json', '-o', str(tree)]
+        if not html:
+            command.append('--extract-media=assets')
+        run(command, cwd=work)
+        document = json.loads(tree.read_text(encoding='utf-8'))
+        base = source.resolve().parent if html else work.resolve()
+        staged = work / 'document.md'
+        media = None
+        try:
+            for kind, target in _media_targets(document['blocks']):
+                url = urlsplit(target[0])
+                if url.scheme or url.netloc or not url.path or url.path.startswith('/'):
+                    continue
+                relative = Path(unquote(url.path).replace('\\', '/'))
+                item = (base / relative).resolve()
+                if not item.is_relative_to(base) or not item.is_file():
+                    if kind == 'Image':
+                        raise ConversionError(f'Не найдено локальное изображение документа: {url.path}')
+                    continue
+                if not html and not item.is_relative_to(base / 'assets'):
+                    continue
+                if media is None:
+                    media = _reserve_path(root / (destination.stem + '_assets'), directory=True)
+                asset = media / item.relative_to(base if html else base / 'assets')
+                if not asset.exists():
+                    asset.parent.mkdir(exist_ok=True, parents=True)
+                    shutil.copyfile(item, asset)
+                path = quote(asset.relative_to(root).as_posix(), safe='/-._~')
+                target[0] = url._replace(path=path).geturl()
+            tree.write_text(json.dumps(document, ensure_ascii=False), encoding='utf-8')
+            run(['pandoc', str(tree), '-f', 'json', '-t', 'gfm', '--wrap=none',
+                 '-o', str(staged)], cwd=work)
+            if not staged.is_file() or not staged.stat().st_size:
+                raise ConversionError("Не удалось создать Markdown")
+            return publish_file(staged, destination)
+        except Exception:
+            if media:
+                shutil.rmtree(media, ignore_errors=True)
+            raise
 
 
 class _OneImageTag(HTMLParser):
@@ -403,83 +513,137 @@ def docx_to_md(source: Path, destination: Path) -> None:
         raise ConversionError("В DOCX нет извлекаемого текста или изображений")
     destination.write_text(content.rstrip() + "\n", encoding="utf-8")
 
+def _csv_workbook(source: Path, destination: Path) -> None:
+    import codecs
+    import csv
+    import io
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+
+    with source.open('rb') as raw:
+        prefix = raw.read(4096)
+    if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = 'utf-16'
+    else:
+        try:
+            codecs.getincrementaldecoder('utf-8-sig')().decode(prefix)
+            encoding = 'utf-8-sig'
+        except UnicodeDecodeError:
+            encoding = 'cp1251'
+    with source.open(encoding=encoding, newline='') as stream:
+        sample = stream.read(8192)
+        try:
+            delimiter = csv.Sniffer().sniff(sample, delimiters=',;\t').delimiter
+        except csv.Error:
+            # Sniffer counts quoted separators when estimating consistency.
+            # Check decoded rows so that a quoted semicolon stays in its cell.
+            def consistent_rows(candidate):
+                counts = [len(row) for row in csv.reader(io.StringIO(sample), delimiter=candidate) if row]
+                return counts.count(counts[0]) if counts and counts[0] > 1 else 0
+            delimiter = max((',', ';', '\t'), key=consistent_rows)
+        stream.seek(0)
+        book = Workbook(write_only=True)
+        sheet = book.create_sheet()
+        try:
+            for row in csv.reader(stream, delimiter=delimiter):
+                cells = []
+                for value in row:
+                    cell = WriteOnlyCell(sheet, value=value)
+                    cell.data_type = 's'
+                    cells.append(cell)
+                sheet.append(cells)
+            book.save(destination)
+        finally:
+            book.close()
+
+
+def _xlsx_to_csv(source: Path, destination: Path) -> None:
+    """Keep the original active sheet, substituting only missing formula results."""
+    import csv
+    from contextlib import ExitStack, closing
+    from openpyxl import load_workbook
+    from .office_native import needs_recalculation
+    from .word_layout import recalculate_workbook
+
+    with ExitStack() as stack:
+        def open_book(path, *, values):
+            return stack.enter_context(closing(load_workbook(path, read_only=True, data_only=values)))
+
+        sheet = open_book(source, values=True).active
+        originals = calculated = None
+        if needs_recalculation(source, active_only=True):
+            originals = open_book(source, values=False)[sheet.title].iter_rows()
+            temp = stack.enter_context(tempfile.TemporaryDirectory(prefix='docforge-calc-'))
+            copy = recalculate_workbook(source, Path(temp))
+            if copy:
+                refreshed = open_book(copy, values=True)
+                if sheet.title in refreshed:
+                    calculated = refreshed[sheet.title].iter_rows(values_only=True)
+        with destination.open('w', encoding='utf-8-sig', newline='') as stream:
+            writer = csv.writer(stream)
+            for row in sheet.iter_rows(values_only=True):
+                if originals is None:
+                    writer.writerow(row)
+                    continue
+                values = list(row)
+                updated = next(calculated, ()) if calculated is not None else ()
+                for column, cell in enumerate(next(originals)):
+                    if cell.data_type == 'f' and values[column] is None:
+                        result = updated[column] if column < len(updated) else None
+                        values[column] = result if result is not None else getattr(cell.value, 'text', cell.value)
+                writer.writerow(values)
+
+
 def native_office_convert(source: Path, target: str, destination: Path) -> None:
-    """Route office formats without LibreOffice; error on unsupported formats."""
+    """Render Office documents or import and export delimited spreadsheets."""
     from .office_native import office_to_pdf, NativeOfficeError
     src = source_ext(source)
     try:
-        if target == 'pdf' and src in {'docx', 'pptx', 'xlsx'}:
+        if target == 'pdf' and src in LAYOUT_INPUTS:
+            from .word_layout import render_layout_pdf
+            if not render_layout_pdf(source, destination):
+                raise ConversionError(f'Не удалось открыть {source.name} для печати в PDF')
+        elif target == 'pdf' and src in {'docx', 'pptx', 'xlsx'}:
             office_to_pdf(source, destination)
         elif target == 'pdf' and src == 'csv':
-            from openpyxl import Workbook
-            import csv
             with tempfile.TemporaryDirectory(prefix='docforge-csv-') as folder:
-                book = Workbook()
-                sheet = book.active
-                with source.open('r', encoding='utf-8-sig', newline='') as stream:
-                    for row in csv.reader(stream):
-                        sheet.append(row)
                 tmp = Path(folder) / 'spreadsheet.xlsx'
-                book.save(tmp)
-                book.close()
+                _csv_workbook(source, tmp)
                 office_to_pdf(tmp, destination)
         elif src == 'csv' and target == 'xlsx':
-            from openpyxl import Workbook
-            import csv
-            book = Workbook()
-            sheet = book.active
-            with source.open('r', encoding='utf-8-sig', newline='') as stream:
-                for row in csv.reader(stream):
-                    sheet.append(row)
-            book.save(destination)
-            book.close()
+            _csv_workbook(source, destination)
         elif src == 'xlsx' and target == 'csv':
-            from openpyxl import load_workbook
-            import csv
-            book = load_workbook(source, read_only=True, data_only=True)
-            try:
-                with destination.open('w', encoding='utf-8-sig', newline='') as stream:
-                    writer = csv.writer(stream)
-                    for row in book.active.iter_rows(values_only=True):
-                        writer.writerow(['' if v is None else v for v in row])
-            finally:
-                book.close()
+            _xlsx_to_csv(source, destination)
         else:
             raise ConversionError(f'Для {src.upper()} → {target.upper()} требуется другой движок; LibreOffice не используется')
     except NativeOfficeError as exc:
         raise ConversionError(str(exc)) from exc
 
 
+def _opaque_image(frame):
+    from PIL import Image
+    rgba = frame.convert("RGBA")
+    background = Image.new("RGB", rgba.size, "white")
+    background.paste(rgba, mask=rgba.getchannel("A"))
+    return background
+
+
+def _save_raster(frame, target: str, destination: Path) -> None:
+    if target == "jpg":
+        _opaque_image(frame).save(destination, "JPEG", quality=92)
+    else:
+        frame.save(destination, format={"png": "PNG", "webp": "WEBP"}[target])
+
+
 def image_convert(source: Path, target: str, destination: Path) -> None:
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, ImageSequence
     with Image.open(source) as image:
-        frame = ImageOps.exif_transpose(image)
         if target == "pdf":
-            if getattr(frame, "n_frames", 1) > 1:
-                frames = []
-                for index in range(frame.n_frames):
-                    frame.seek(index)
-                    frames.append(ImageOps.exif_transpose(frame.copy()).convert("RGB"))
-                frames[0].save(destination, "PDF", resolution=150, save_all=True, append_images=frames[1:])
-            else:
-                bg = Image.new("RGB", frame.size, "white")
-                if frame.mode in ("RGBA", "LA") or "transparency" in frame.info:
-                    rgba = frame.convert("RGBA")
-                    bg.paste(rgba, mask=rgba.getchannel("A"))
-                else:
-                    bg.paste(frame.convert("RGB"))
-                bg.save(destination, "PDF", resolution=150)
+            frames = (_opaque_image(ImageOps.exif_transpose(frame)) for frame in ImageSequence.Iterator(image))
+            first = next(frames)
+            first.save(destination, "PDF", resolution=150, save_all=True, append_images=frames)
         elif target in IMAGE_DEST:
-            if target == "jpg":
-                rgb = Image.new("RGB", frame.size, "white")
-                if frame.mode in ("RGBA", "LA") or "transparency" in frame.info:
-                    rgba = frame.convert("RGBA")
-                    rgb.paste(rgba, mask=rgba.getchannel("A"))
-                else:
-                    rgb.paste(frame.convert("RGB"))
-                rgb.save(destination, "JPEG", quality=92)
-            else:
-                frame.save(destination, format={"png": "PNG", "webp": "WEBP"}[target])
+            _save_raster(ImageOps.exif_transpose(image), target, destination)
         else:
             raise ConversionError(f"Конвертация изображения в {target} недоступна")
 
@@ -502,7 +666,8 @@ def _ocr_page(page) -> str:
         langs = ["rus+eng", "eng"]
         for lang in langs:
             p = subprocess.run(["tesseract", str(image_file), "stdout", "-l", lang],
-                               capture_output=True, text=True, timeout=90, check=False)
+                               capture_output=True, encoding='utf-8', errors='replace', timeout=90, check=False,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             if p.returncode == 0 and p.stdout.strip():
                 return p.stdout.strip()
     return ""
@@ -700,7 +865,11 @@ def convert(source: str | Path, target: str, out_dir: str | Path | None = None) 
         raise ConversionError(f"Преобразование {src_type.upper()} → {dest_type.upper()} не поддерживается")
     missing = missing_dependencies(src_type, dest_type)
     if missing:
-        raise ConversionError("Не хватает компонентов: " + ", ".join(missing) + ". Выполните install.sh")
+        message = "Не хватает компонентов: " + ", ".join(missing)
+        if src_type in LAYOUT_INPUTS:
+            raise ConversionError(message)
+        installer = 'INSTALL-WINDOWS.cmd' if sys.platform == 'win32' else 'INSTALL-LINUX.sh'
+        raise ConversionError(f'{message}. Запустите {installer}.')
     resources = None
     if src_type == 'md' and dest_type in {'pdf', 'docx', 'html', 'odt', 'epub', 'txt'}:
         from .md_assets import inspect_markdown
@@ -712,9 +881,20 @@ def convert(source: str | Path, target: str, out_dir: str | Path | None = None) 
     folder.mkdir(parents=True, exist_ok=True)
     if not folder.is_dir():
         raise ConversionError("Неверная папка назначения")
+    if src_type in IMAGE_TYPES and dest_type in IMAGE_DEST:
+        from PIL import Image, ImageOps, ImageSequence
+        with Image.open(src) as image:
+            if getattr(image, "n_frames", 1) > 1:
+                dest = _reserve_path(folder / f"{src.stem}_{dest_type}_pages", directory=True)
+                try:
+                    for n, frame in enumerate(ImageSequence.Iterator(image), 1):
+                        _save_raster(ImageOps.exif_transpose(frame), dest_type, dest / f"page_{n:03}.{dest_type}")
+                except Exception:
+                    shutil.rmtree(dest, ignore_errors=True)
+                    raise
+                return dest
     if src_type == "pdf" and dest_type in {"png", "jpg"}:
-        dest = unique_path(folder / f"{src.stem}_{dest_type}_pages", is_dir=True)
-        dest.mkdir()
+        dest = _reserve_path(folder / f"{src.stem}_{dest_type}_pages", directory=True)
         try:
             pdf_to_images(src, dest, dest_type)
         except Exception:
@@ -734,8 +914,7 @@ def convert(source: str | Path, target: str, out_dir: str | Path | None = None) 
             if not markdown_file.is_file() or not markdown_file.stat().st_size:
                 raise ConversionError("Не удалось создать Markdown")
             # Create an exclusive destination; never replace older export folders.
-            destination = unique_path(folder / f"{src.stem}_markdown", is_dir=True)
-            destination.mkdir(exist_ok=False)
+            destination = _reserve_path(folder / f"{src.stem}_markdown", directory=True)
             try:
                 for item in stage.iterdir():
                     shutil.move(str(item), str(destination / item.name))
@@ -744,6 +923,8 @@ def convert(source: str | Path, target: str, out_dir: str | Path | None = None) 
                 raise
         return destination
     dest = unique_path(folder / f"{src.stem}.{dest_type}")
+    if dest_type == "md" and src_type in {"html", "odt", "epub"}:
+        return _portable_markdown(src, dest)
     # Use a temporary target and rename only after successful conversion.
     with tempfile.TemporaryDirectory(prefix="docforge-convert-", dir=folder) as tmp:
         staged = Path(tmp) / dest.name
@@ -754,7 +935,7 @@ def convert(source: str | Path, target: str, out_dir: str | Path | None = None) 
                 pdf_to_docx(src, staged)
         elif src_type in IMAGE_TYPES:
             image_convert(src, dest_type, staged)
-        elif dest_type == "pdf" and src_type in {"docx", "pptx", "xlsx", "csv"}:
+        elif dest_type == "pdf" and (src_type in LAYOUT_INPUTS or src_type in {"docx", "pptx", "xlsx", "csv"}):
             native_office_convert(src, dest_type, staged)
         elif dest_type == "pdf":
             text_to_pdf(src, staged)
@@ -763,8 +944,6 @@ def convert(source: str | Path, target: str, out_dir: str | Path | None = None) 
         elif src_type in OFFICE_TYPES and src_type not in PANDOC_TYPES:
             native_office_convert(src, dest_type, staged)
         else:
-            # Extract media relative to final destination by using the output dir as cwd.
-            # Pandoc's --extract-media path can be outside stage; move it on success.
             pandoc_convert(src, dest_type, staged)
         if not staged.is_file() or staged.stat().st_size == 0:
             raise ConversionError("Конвертация завершилась, но выходной файл пуст")
@@ -790,13 +969,17 @@ def convert(source: str | Path, target: str, out_dir: str | Path | None = None) 
         if resources and dest_type == 'txt':
             from .md_assets import txt_resources_sidecar
             sidecar = txt_resources_sidecar(staged, resources)
-        shutil.move(str(staged), str(dest))
-        if sidecar:
-            shutil.move(str(sidecar), str(unique_path(folder / f'{dest.stem}_resources.zip')))
-        media = Path(tmp) / f"{dest.stem}_assets"
-        if media.exists():
-            saved_assets = unique_path(folder / media.name, is_dir=True)
-            shutil.move(str(media), str(saved_assets))
+        dest = _reserve_path(dest)
+        saved_sidecar = None
+        try:
+            if sidecar:
+                saved_sidecar = publish_file(sidecar, folder / f'{dest.stem}_resources.zip')
+            staged.replace(dest)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            if saved_sidecar:
+                saved_sidecar.unlink(missing_ok=True)
+            raise
     return dest
 
 
@@ -812,7 +995,7 @@ def merge_pdfs(items: list[str | Path], out_dir: str | Path | None = None) -> Pa
     inputs = _pdf_only(items, minimum=2)
     folder = Path(out_dir).expanduser().absolute() if out_dir else inputs[0].parent
     folder.mkdir(parents=True, exist_ok=True)
-    output = unique_path(folder / "Объединённый.pdf")
+    output = folder / "Объединённый.pdf"
     writer = PdfWriter()
     try:
         for path in inputs:
@@ -822,14 +1005,12 @@ def merge_pdfs(items: list[str | Path], out_dir: str | Path | None = None) -> Pa
             writer.append(reader)
         if len(writer.pages) == 0:
             raise ConversionError("Ни одной страницы для объединения")
-        with output.open("xb") as stream:
-            writer.write(stream)
-    except Exception:
-        output.unlink(missing_ok=True)
-        raise
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            staged = Path(tmp) / 'merged.pdf'
+            writer.write(staged)
+            return publish_file(staged, output)
     finally:
         writer.close()
-    return output
 
 
 def parse_pages(spec: str, total: int) -> list[int]:
@@ -863,8 +1044,7 @@ def split_pdf(source: str | Path, spec: str = "all", out_dir: str | Path | None 
     pages = parse_pages(spec, len(reader.pages))
     folder = Path(out_dir).expanduser().absolute() if out_dir else src.parent
     folder.mkdir(parents=True, exist_ok=True)
-    dest = unique_path(folder / f"{src.stem}_страницы", is_dir=True)
-    dest.mkdir()
+    dest = _reserve_path(folder / f"{src.stem}_страницы", directory=True)
     try:
         for index in pages:
             writer = PdfWriter()
@@ -888,20 +1068,17 @@ def rotate_pdf(source: str | Path, degrees: int = 90, out_dir: str | Path | None
         raise ConversionError("PDF защищён паролем")
     folder = Path(out_dir).expanduser().absolute() if out_dir else src.parent
     folder.mkdir(parents=True, exist_ok=True)
-    dest = unique_path(folder / f"{src.stem}_повёрнут_{degrees}.pdf")
-    writer = PdfWriter()
+    dest = folder / f"{src.stem}_повёрнут_{degrees}.pdf"
+    writer = PdfWriter(clone_from=reader)
     try:
-        for page in reader.pages:
-            writer.add_page(page)
-            writer.pages[-1].rotate(degrees)
-        with dest.open("xb") as stream:
-            writer.write(stream)
-    except Exception:
-        dest.unlink(missing_ok=True)
-        raise
+        for page in writer.pages:
+            page.rotate(degrees)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            staged = Path(tmp) / 'rotated.pdf'
+            writer.write(staged)
+            return publish_file(staged, dest)
     finally:
         writer.close()
-    return dest
 
 
 def compress_pdf(source: str | Path, level: str = "ebook", out_dir: str | Path | None = None) -> Path:
@@ -920,8 +1097,7 @@ def compress_pdf(source: str | Path, level: str = "ebook", out_dir: str | Path |
              f"-sOutputFile={intermediate}", str(src)], timeout=300)
         if not intermediate.is_file() or intermediate.stat().st_size == 0:
             raise ConversionError("Ghostscript не создал выходной файл")
-        shutil.move(str(intermediate), str(dest))
-    return dest
+        return publish_file(intermediate, dest)
 
 
 def doctor() -> dict[str, bool]:

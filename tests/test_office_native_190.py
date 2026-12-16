@@ -58,7 +58,9 @@ def office_samples(tmp_path):
     return {'docx':path_docx,'pptx':path_pptx,'xlsx':path_xlsx,'md':path_md}
 
 
-def test_no_libreoffice_dependency_or_process(office_samples):
+def test_office_exports_without_an_installed_suite(office_samples, monkeypatch):
+    monkeypatch.setattr('docforge.word_layout._writer', lambda: None)
+    monkeypatch.setattr('docforge.word_layout._word_available', lambda: False)
     assert all('libreoffice' not in core.needs(s, 'pdf') for s in ('docx','pptx','xlsx','md'))
     assert 'libreoffice' not in core.doctor()
     with patch('docforge.core.run') as run_spy:
@@ -116,11 +118,11 @@ def test_csv_spreadsheet_roundtrip(tmp_path):
         assert 'Казань' in doc[0].get_text()
 
 
-def test_legacy_file_formats_are_not_misrepresented():
-    assert core.SUPPORTED['doc'] == ()
-    assert core.SUPPORTED['ppt'] == ()
-    assert core.SUPPORTED['xls'] == ()
-    assert core.SUPPORTED['odp'] == ()
+@pytest.mark.parametrize('available', [False, True])
+def test_legacy_file_formats_require_local_layout_engine(available, monkeypatch):
+    monkeypatch.setattr('docforge.word_layout.layout_available', lambda _: available)
+    for extension in ('doc', 'ppt', 'xls', 'odp', 'ods'):
+        assert ('pdf' in core.targets_for('file.' + extension)) == available
 
 
 def test_preferred_adapter_mock_path(tmp_path, monkeypatch):

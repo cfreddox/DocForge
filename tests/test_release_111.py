@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_release_and_root_installers():
-    assert __version__ == '1.11.0'
+    assert f'#define MyAppVersion "{__version__}"' in (ROOT / 'windows/inno/DocForge.iss').read_text()
     assert 'START-HERE.cmd' in (ROOT / 'INSTALL-WINDOWS.cmd').read_text()
     assert 'install.sh' in (ROOT / 'INSTALL-LINUX.sh').read_text()
     assert (ROOT / 'README.md').exists()

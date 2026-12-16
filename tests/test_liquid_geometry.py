@@ -88,7 +88,8 @@ def test_qt_dependency_and_command_dispatch():
     assert 'show_liquid_zone' in (root/'docforge/cli.py').read_text()
     assert "command + ['--dropzone']" in (root/'docforge/gui.py').read_text()
     p=subprocess.run([sys.executable,'-m','docforge','--version'],capture_output=True,text=True)
-    assert p.returncode==0 and '1.11.0' in p.stdout
+    from docforge import __version__
+    assert p.returncode == 0 and p.stdout.strip() == f'DocForge {__version__}'
 
 
 @pytest.mark.skipif(__import__('importlib').util.find_spec('PySide6') is None,

@@ -73,7 +73,7 @@ if [[ "${DOCFORGE_TEST_SKIP_QT_SETUP:-0}" != "1" ]]; then
   echo 'Устанавливаю независимый движок DOCX/XLSX/PPTX → PDF...'
   "$APP_DIR/venv/bin/python" -m pip install --disable-pip-version-check 'office2pdf-python==0.4.1' 'openpyxl>=3.1,<4' 'python-pptx>=1.0,<2'
 fi
-echo '[2/5] Подготовка обновления DocForge 1.10.0...' 
+echo "[2/5] Подготовка обновления $(cd "$ROOT" && python3 -m docforge --version)…"
 cp -a -- "$ROOT/docforge" "$stage_dir/docforge"
 cp -a -- "$ROOT/assets" "$stage_dir/assets"
 cp -- "$ROOT/nautilus/docforge_extension.py" "$stage_dir/nautilus.py"

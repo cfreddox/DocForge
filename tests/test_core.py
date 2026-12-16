@@ -220,7 +220,8 @@ def test_cli_subprocess(sample_md):
     version = subprocess.run([sys.executable, "-m", "docforge", "--version"],
                               capture_output=True, text=True, check=False)
     assert version.returncode == 0
-    assert "1.11.0" in version.stdout
+    from docforge import __version__
+    assert version.stdout.strip() == f"DocForge {__version__}"
     bad = subprocess.run([sys.executable, "-m", "docforge", "convert", "--to", "epub", str(sample_md.with_suffix(".pdf"))],
                          capture_output=True, text=True, check=False)
     assert bad.returncode == 1

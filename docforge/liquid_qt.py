@@ -31,7 +31,7 @@ from .appearance import (ACCENTS, ANIMATION_STYLES, DEFAULTS, SIZES, THEMES, ZON
                          SLIDER_SETTINGS, setting_from_slider, slider_from_setting,
                          glass_opacity_strength,
                          config_file, load_settings, save_settings)
-from .core import (ConversionError, compress_pdf, convert, merge_pdfs,
+from .core import (ConversionError, compress_pdf, convert_batch, merge_pdfs,
                    rotate_pdf, source_ext, split_pdf)
 from .liquid_geometry import (CENTER_H, CENTER_W, DESIGN_H, DESIGN_W,
                               IDLE_H, IDLE_W, PETAL_H, PETAL_W, draw_scale,
@@ -771,7 +771,7 @@ class LiquidZone(QWidget):
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     results = [paths[0]]
                 elif action.operation=='convert':
-                    results=[convert(path,action.target) for path in paths]
+                    results=convert_batch(paths,action.target)
                 elif action.operation=='split':
                     results=[split_pdf(path,'all') for path in paths]
                 elif action.operation=='compress':

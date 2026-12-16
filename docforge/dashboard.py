@@ -15,6 +15,14 @@ from .appearance import ACCENTS
 
 def dashboard_colors(settings: dict) -> dict[str, str]:
     dark = settings.get('theme') == 'midnight'
+    if settings.get('theme', 'liquid_light') == 'liquid_light':
+        return {
+            'background': '#f5f7fb', 'card': '#ffffff', 'inset': '#eaf0f8',
+            'border': '#cad5e3', 'text': '#202a39', 'muted': '#506174',
+            'accent': ACCENTS.get(settings.get('accent'), ('Синий', '#2459a9'))[1]
+                      if settings.get('accent') != 'blue' else '#2459a9',
+            'success': '#157658', 'hover': '#dbe6f5',
+        }
     return {
         'background': '#202a3b' if dark else '#263348',
         'card': '#2d3c53' if dark else '#35445a',
@@ -24,6 +32,7 @@ def dashboard_colors(settings: dict) -> dict[str, str]:
         'muted': '#b6c7dc',
         'accent': ACCENTS.get(settings.get('accent', 'blue'), ACCENTS['blue'])[1],
         'success': '#91e7c4',
+        'hover': '#5b6f89',
     }
 
 
@@ -124,11 +133,12 @@ class DashboardButton(tk.Canvas):
         w, h = max(35, self.winfo_width()), max(12, self.winfo_height())
         disabled = str(self.cget('state')) == 'disabled'
         if disabled:
-            background, foreground = '#4a566a', '#9fabba'
+            background, foreground = self.colors['inset'], self.colors['muted']
         elif self.primary:
-            background, foreground = self.colors['accent'], '#0b1730'
+            background = self.colors['accent']
+            foreground = 'white' if background == '#2459a9' else '#0b1730'
         else:
-            background, foreground = ('#5b6f89' if self._hovered else self.colors['inset']), self.colors['text']
+            background, foreground = (self.colors['hover'] if self._hovered else self.colors['inset']), self.colors['text']
         r = min((h - 4)/2, 15)
         self.create_rectangle(2+r, 2, w-2-r, h-2, fill=background, outline='', tags='pill')
         self.create_oval(2, 2, 2+2*r, h-2, fill=background, outline='', tags='pill')

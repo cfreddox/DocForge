@@ -61,10 +61,10 @@ def test_settings_window_is_independent_and_can_move_via_wayland():
     assert 'QColor(34,47,68,239)' in section
 
 
-def test_dark_dashboard_palette_and_rounded_panels():
+def test_dashboard_respects_selected_theme_and_accent():
     for theme in ('liquid_light', 'liquid_dark', 'midnight'):
         colors = dashboard_colors({'theme': theme, 'accent': 'violet'})
-        assert colors['text'] == '#f6f8fe'
+        assert colors['text'] == ('#202a39' if theme == 'liquid_light' else '#f6f8fe')
         assert colors['accent'] == '#A78BFA'
         image = panel_texture(420, 300, colors['card'])
         assert image.mode == 'RGBA'
@@ -84,7 +84,7 @@ root = RootClass(); select_appearance(load_settings()); setup_style(root)
 main = MainWindow(root)
 root.update_idletasks()
 assert len([w for w in root.winfo_children() if w.winfo_class() == 'Frame']) >= 2
-assert main.dashboard_colors['text'] == '#f6f8fe'
+assert main.dashboard_colors['text'] == '#202a39'
 assert main.convert_btn.winfo_exists()
 assert isinstance(main.convert_btn, DashboardButton)
 assert main.combo.winfo_exists()

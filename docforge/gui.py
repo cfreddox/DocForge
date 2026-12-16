@@ -18,7 +18,7 @@ from .appearance import (ACCENTS, ANIMATION_STYLES, DEFAULTS, SIZES, THEMES, ZON
                          load_settings, on_primary, palette, save_settings)
 from .glass import glass_panel
 from .petals import Action, BASE_W, BASE_H, actions_for
-from .core import (SUPPORTED, ConversionError, common_targets, compress_pdf, convert,
+from .core import (SUPPORTED, BatchConversionError, ConversionError, common_targets, compress_pdf, convert_batch,
                    merge_pdfs, rotate_pdf, source_ext, split_pdf)
 
 try:
@@ -131,17 +131,24 @@ class AppHost:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.events: queue.Queue = queue.Queue()
-        self.root.after(120, self._poll)
+        self._timer = self.root.after(120, self._poll)
+        root.bind('<Destroy>', self._stop_polling, add='+')
+
+    def _stop_polling(self, event):
+        if event.widget is self.root and self._timer is not None:
+            self.root.after_cancel(self._timer)
+            self._timer = None
 
     def submit(self, job: Callable, finished: Callable, failed: Callable):
         def worker():
             try:
                 self.events.put((finished, job()))
             except Exception as exc:
-                self.events.put((failed, str(exc)))
+                self.events.put((failed, exc if isinstance(exc, BatchConversionError) else str(exc)))
         threading.Thread(target=worker, daemon=True).start()
 
     def _poll(self):
+        self._timer = None
         try:
             while True:
                 callback, data = self.events.get_nowait()
@@ -150,7 +157,7 @@ class AppHost:
             pass
         try:
             if self.root.winfo_exists():
-                self.root.after(120, self._poll)
+                self._timer = self.root.after(120, self._poll)
         except tk.TclError:
             pass
 
@@ -277,7 +284,7 @@ class QuickDialog(tk.Toplevel):
         self.busy = True
         self.canvas.itemconfigure(self.status_id, text="Преобразование…", fill=MUTED)
         def job():
-            return [convert(path, target) for path in self.paths]
+            return convert_batch(self.paths, target)
         def success(files):
             self.busy = False
             self.out = files[-1]
@@ -600,7 +607,7 @@ class DropZone(tk.Toplevel):
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return [paths[0]]
             if action.operation == "convert":
-                return [convert(path, action.target) for path in paths]
+                return convert_batch(paths, action.target)
             if action.operation == "split":
                 return [split_pdf(p,"all") for p in paths]
             if action.operation == "compress":
@@ -973,6 +980,7 @@ class MainWindow:
         self.host = AppHost(root)
         self.paths: list[Path] = []
         self.last_output: Path | None = None
+        self._pdf_exports: dict[Path, Path] = {}
         self.busy = False
         root.title(f"DocForge {__version__} — документы и PDF")
         root.geometry(on_primary(root, 1280, 820))
@@ -982,7 +990,7 @@ class MainWindow:
             self.add_files(initial)
 
     def _build(self):
-        """Dark, rounded dashboard matching the standalone glass settings."""
+        """Document dashboard using the selected light or dark palette."""
         from .dashboard import DashboardButton, DashboardCard, dashboard_colors
         c = dashboard_colors(load_settings())
         self.dashboard_colors = c
@@ -1004,31 +1012,12 @@ class MainWindow:
                         troughcolor=c['card'], borderwidth=0, arrowsize=10)
 
         top = tk.Frame(self.root, bg=c['background'])
-        top.pack(fill='x', padx=26, pady=(24, 18))
+        top.pack(fill='x', padx=26, pady=(13, 11))
         branding = tk.Frame(top, bg=c['background'])
         branding.pack(side='left', fill='y')
-        label(branding, '◆  DocForge', size=22, bold=True).pack(anchor='w')
-        label(branding, 'Локально · без загрузки документов', size=9, muted=True).pack(anchor='w')
+        label(branding, 'DocForge', size=22, bold=True).pack(anchor='w')
         button(top, 'Зона на экране', self.show_zone).pack(side='right', padx=(9, 0))
         button(top, '⚙  Оформление', self.open_settings).pack(side='right')
-
-        # Always-visible workspace navigation, rather than hiding features in a menu.
-        navigation = tk.Frame(self.root, bg=c['background'])
-        navigation.pack(fill='x', padx=26, pady=(0, 12))
-        for title, handler in [
-            ('Главная', lambda: self.drop_label.focus_set()),
-            ('Конвертация', lambda: self.combo.focus_set()),
-            ('Редактор PDF', self.edit_pdf),
-            ('Инструменты', lambda: self.status.configure(text='Инструменты PDF — справа')),
-            ('Настройки', self.open_settings),
-        ]:
-            nav_btn = tk.Button(navigation, text=title, command=handler,
-                                bg=c['inset'] if title == 'Главная' else c['card'],
-                                fg=c['text'], activebackground=c['inset'],
-                                activeforeground=c['text'], bd=0, relief='flat',
-                                padx=17, pady=7, cursor='hand2',
-                                font=('DejaVu Sans', 10, 'bold' if title == 'Главная' else 'normal'))
-            nav_btn.pack(side='left', padx=(0, 7))
 
         middle = tk.Frame(self.root, bg=c['background'])
         middle.pack(fill='both', expand=True, padx=26)
@@ -1039,8 +1028,6 @@ class MainWindow:
         label(sidebar, 'ФАЙЛЫ', muted=True, bold=True).pack(anchor='w', padx=5, pady=(13, 12))
         button(sidebar, '+ Открыть файл', self.browse).pack(fill='x', padx=4, pady=3)
         label(sidebar, 'БЫСТРЫЕ ДЕЙСТВИЯ', muted=True, bold=True, size=9).pack(anchor='w', padx=5, pady=(19, 9))
-        button(sidebar, 'Редактор PDF', self.edit_pdf).pack(fill='x', padx=4, pady=3)
-        button(sidebar, 'Конвертировать', lambda: self.combo.focus_set()).pack(fill='x', padx=4, pady=3)
         button(sidebar, 'Проверить MD', self.check_md_links).pack(fill='x', padx=4, pady=3)
         label(sidebar, 'ПОСЛЕДНИЕ', muted=True, bold=True, size=9).pack(anchor='w', padx=5, pady=(18, 9))
         self.recent_list = tk.Listbox(sidebar, bg=c['card'], fg=c['muted'], bd=0, relief='flat',
@@ -1054,7 +1041,7 @@ class MainWindow:
         left_card.pack(side='left', fill='both', expand=True, padx=(0, 13))
         left = left_card.inner
         main_hint = ('↓\nПеретащите файлы сюда\nили нажмите для выбора' if DND_ENABLED
-                     else '↓\nНажмите для выбора файлов\n(для Drag & Drop нужен tkinterdnd2)')
+                     else 'Нажмите для выбора файлов')
         self.drop_label = tk.Label(left, text=main_hint, bg=c['inset'], fg=c['text'],
                                    font=('DejaVu Sans', 10), pady=6, cursor='hand2',
                                    highlightbackground=c['border'], highlightthickness=1)
@@ -1071,7 +1058,7 @@ class MainWindow:
         listframe.configure(height=85)
         listframe.pack_propagate(False)
         self.filelist = tk.Listbox(listframe, bg=c['card'], fg=c['text'],
-                                   selectbackground=c['inset'], selectforeground='white',
+                                   selectbackground=c['inset'], selectforeground=c['text'],
                                    activestyle='none', relief='flat', bd=0, highlightthickness=0,
                                    font=('DejaVu Sans', 10), selectmode='extended')
         self.filelist.pack(side='left', fill='both', expand=True)
@@ -1085,8 +1072,7 @@ class MainWindow:
         preview_header = tk.Frame(left, bg=c['card'])
         preview_header.pack(fill='x', padx=12, pady=(0,6))
         label(preview_header,'ПРЕДПРОСМОТР ДОКУМЕНТА',muted=True,bold=True,size=9).pack(side='left')
-        button(preview_header,'Открыть редактор',self.edit_pdf).pack(side='right')
-        self.preview_canvas = tk.Canvas(left, bg='#19273d', bd=0, highlightthickness=0)
+        self.preview_canvas = tk.Canvas(left, bg=c['inset'], bd=0, highlightthickness=0)
         self.preview_canvas.pack(fill='both', expand=True, padx=12, pady=(0,12))
         self._preview_image = None
         self._preview_cache = None
@@ -1112,27 +1098,20 @@ class MainWindow:
         for title, op in [('Объединить PDF', 'merge'), ('Разделить на страницы', 'split'),
                           ('Повернуть страницы', 'rotate'), ('Сжать PDF', 'compress')]:
             button(right, title, lambda t=op: self.do_tool(t)).pack(fill='x', padx=12, pady=2)
-        label(right, 'Для операций выберите PDF слева.', muted=True, size=9).pack(anchor='w', padx=12, pady=(14, 0))
 
         quickbar = tk.Frame(self.root, bg=c['background'])
         quickbar.pack(fill='x', padx=26, pady=(11, 0))
         label(quickbar, 'БЫСТРАЯ КОНВЕРТАЦИЯ', muted=True, bold=True, size=9).pack(side='left', padx=(0, 12))
-        for title, color in [('PDF', '#FF7998'), ('MD', '#BE90FF'),
-                             ('DOCX', '#77BDFF'), ('TXT', '#67DDC0')]:
-            from PIL import ImageColor
-            rgb = ImageColor.getrgb(color)
-            dark = '#%02x%02x%02x' % tuple(max(0,int(v*.24)) for v in rgb)
-            tk.Button(quickbar, text='  '+title+'  ', command=lambda fmt=title.lower(): self.quick_target(fmt),
-                      bg=dark, fg=color, activebackground=color, activeforeground='#152a43',
-                      bd=1, relief='solid', highlightthickness=1, highlightbackground=color,
-                      padx=16, pady=7, cursor='hand2',
-                      font=('DejaVu Sans', 10, 'bold')).pack(side='left', padx=5)
+        for title in ('PDF', 'MD', 'DOCX', 'TXT'):
+            tk.Button(quickbar,text=title,command=lambda fmt=title.lower():self.quick_target(fmt),
+                      bg=c['inset'],fg=c['text'],activebackground=c['hover'],activeforeground=c['text'],
+                      bd=0,relief='flat',padx=15,pady=6,cursor='hand2',
+                      font=('DejaVu Sans',10)).pack(side='left',padx=3)
         bottom = tk.Frame(self.root, bg=c['background'])
-        bottom.pack(fill='x', padx=26, pady=(10, 17))
+        bottom.pack(fill='x', padx=26, pady=(7, 10))
         self.status = label(bottom, 'Готово к работе', muted=True)
         self.status.pack(side='left')
         button(bottom, 'Папка результата', self.show_last).pack(side='right', padx=(9, 0))
-        button(bottom, '+  Добавить файлы', self.browse, True).pack(side='right')
         self._autostart_var = tk.BooleanVar(value=self.is_autostart())
         autostart = tk.Checkbutton(bottom, text='Зона при входе в систему',
                                   variable=self._autostart_var, command=self.toggle_autostart,
@@ -1142,18 +1121,25 @@ class MainWindow:
         autostart.pack(side='right', padx=8)
         self.refresh_formats()
 
+    def selected_pdf(self) -> Path | None:
+        indices = self.filelist.curselection()
+        paths = [self.paths[i] for i in indices if i < len(self.paths)] if indices else self.paths
+        for path in paths:
+            pdf = path if source_ext(path) == 'pdf' else self._pdf_exports.get(path)
+            if pdf and pdf.is_file():
+                return pdf
+        return None
+
     def _preview_selected_pdf(self) -> None:
         if not hasattr(self, 'preview_canvas') or not self.preview_canvas.winfo_exists():
             return
         canvas=self.preview_canvas
         canvas.delete('all')
-        choices=self.filelist.curselection()
-        candidates=([self.paths[i] for i in choices if i<len(self.paths)] if choices else self.paths)
-        pdf=next((p for p in candidates if source_ext(p)=='pdf'),None)
+        pdf = self.selected_pdf()
         w,h=max(10,canvas.winfo_width()),max(10,canvas.winfo_height())
         if not pdf or w<90 or h<90:
-            canvas.create_text(w/2,max(35,h/2),text='PDF · предпросмотр страниц\n\nДобавьте PDF и выделите его в списке',
-                               fill='#A5BDD8',font=('DejaVu Sans',11),justify='center')
+            canvas.create_text(w/2,max(35,h/2),text='Выберите PDF для просмотра',
+                               fill=self.dashboard_colors['muted'],font=('DejaVu Sans',11),justify='center')
             return
         try:
             import pymupdf as fitz
@@ -1168,10 +1154,10 @@ class MainWindow:
             cx,cy=w//2,h//2
             canvas.create_rectangle(cx-image.width//2-3,cy-image.height//2-3,
                                     cx+image.width//2+3,cy+image.height//2+3,
-                                    fill='#07111f',outline='#8db8ef',width=1)
+                                    fill=self.dashboard_colors['border'],outline=self.dashboard_colors['border'],width=1)
             canvas.create_image(cx,cy,image=self._preview_image)
-        except Exception as exc:
-            canvas.create_text(w/2,h/2,text='Предпросмотр недоступен',fill='#a7bedc')
+        except Exception:
+            canvas.create_text(w/2,h/2,text='Предпросмотр недоступен',fill=self.dashboard_colors['muted'])
 
     @staticmethod
     def _recent_file() -> Path:
@@ -1240,9 +1226,7 @@ class MainWindow:
 
     def edit_pdf(self):
         import sys
-        selected = self.filelist.curselection()
-        candidates = [self.paths[i] for i in selected] if selected else self.paths
-        pdf = next((p for p in candidates if p.suffix.lower() == '.pdf'), None)
+        pdf = self.selected_pdf()
         if pdf is None:
             choice = filedialog.askopenfilename(parent=self.root, title='Редактировать PDF',
                                                 filetypes=[('PDF', '*.pdf')])
@@ -1272,10 +1256,7 @@ class MainWindow:
             messagebox.showerror("DocForge", str(exc), parent=self.root)
 
     def open_settings(self):
-        # Keep the complete appearance editor in the same slate-glass visual
-        # family as the new dashboard and the independent Qt zone settings.
-        # This changes only the editor palette, not the saved user theme.
-        select_appearance({**load_settings(), 'theme': 'liquid_dark'})
+        select_appearance(load_settings())
         SettingsDialog(self.root, lambda: refresh_appearance(self.root))
 
     def apply_settings(self):
@@ -1332,15 +1313,16 @@ class MainWindow:
                 self.root.after_idle(self._preview_selected_pdf)
         self.refresh_formats()
         if bad_md_resources:
-            self.status.config(text='MD: проверьте вложения перед конвертацией', fg='#ffadad')
+            self.status.config(text='MD: проверьте вложения перед конвертацией', fg=ERROR)
             messagebox.showwarning('DocForge · Markdown', '\n'.join(bad_md_resources[:4]), parent=self.root)
         elif invalid:
-            self.status.config(text="Пропущены неподдерживаемые файлы: " + ", ".join(invalid[:3]), fg="#ffadad")
+            self.status.config(text="Пропущены неподдерживаемые файлы: " + ", ".join(invalid[:3]), fg=ERROR)
         else:
             self.status.config(text=f"Добавлено файлов: {len(self.paths)}", fg=MUTED)
 
     def clear(self):
         self.paths.clear()
+        self._pdf_exports.clear()
         self.drop_label.configure(text="↓  Перетащите файлы сюда или выберите", pady=12)
         self.filelist.delete(0, "end")
         self.refresh_formats()
@@ -1348,9 +1330,11 @@ class MainWindow:
 
     def remove_selected(self):
         for index in reversed(self.filelist.curselection()):
+            self._pdf_exports.pop(self.paths[index], None)
             del self.paths[index]
             self.filelist.delete(index)
         self.refresh_formats()
+        self._preview_selected_pdf()
 
     def browse(self):
         paths = filedialog.askopenfilenames(title="Выберите документы")
@@ -1364,7 +1348,7 @@ class MainWindow:
         self.format_var.set(current.upper() if current in targets else (targets[0].upper() if targets else ""))
         self.convert_btn.configure(state="normal" if targets else "disabled")
 
-    def _execute(self, label: str, work: Callable):
+    def _execute(self, label: str, work: Callable, on_success=None):
         if self.busy:
             return
         self.busy = True
@@ -1374,19 +1358,27 @@ class MainWindow:
             self.busy = False
             self.refresh_formats()
             self.last_output = outputs[-1]
+            if on_success:
+                on_success(outputs)
             self.status.config(text=f"Готово: {len(outputs)} результат(ов). Последний: {outputs[-1].name}", fg=GREEN)
         def failed(reason):
             self.busy = False
             self.refresh_formats()
-            self.status.config(text="Ошибка — проверьте сообщение", fg="#ffadad")
-            messagebox.showerror("Ошибка DocForge", reason, parent=self.root)
+            if isinstance(reason, BatchConversionError) and reason.outputs:
+                self.last_output = reason.outputs[-1]
+            self.status.config(text=str(reason).splitlines()[0][:90], fg=ERROR)
+            messagebox.showerror("Результат обработки", str(reason), parent=self.root)
         self.host.submit(work, completed, failed)
 
     def convert_selected(self):
         if not self.paths or not self.format_var.get():
             return
         items, target = self.paths.copy(), self.format_var.get().lower()
-        self._execute(f"Конвертация в {target.upper()}", lambda: [convert(p, target) for p in items])
+        def show_export(outputs):
+            if target == 'pdf':
+                self._pdf_exports.update(zip(items, outputs))
+                self._preview_selected_pdf()
+        self._execute(f"Конвертация в {target.upper()}", lambda: convert_batch(items, target), show_export)
 
     def do_tool(self, tool: str):
         import tkinter.simpledialog as dialog

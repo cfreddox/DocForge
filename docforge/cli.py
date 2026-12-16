@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import (ConversionError, compress_pdf, convert, doctor, merge_pdfs, rotate_pdf, split_pdf)
+from .core import (BatchConversionError, ConversionError, compress_pdf, convert_batch, doctor,
+                   merge_pdfs, rotate_pdf, split_pdf)
 
 
 def notify(title: str, body: str) -> None:
@@ -80,6 +81,7 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.environ.setdefault('PYMUPDF_MESSAGE', 'logging:level=30')
     values = sys.argv[1:] if argv is None else list(argv)
     # Short modes used in the .desktop entry and Nautilus scripts.
     aliases = {"--main": ["gui"], "--dropzone": ["dropzone"], "--dropzone-once": ["dropzone-once"],
@@ -98,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == 'edit':
             from .pdf_editor import show_pdf_editor
-            show_pdf_editor(args.file, content_mode=True)
+            show_pdf_editor(args.file)
             return 0
         if args.command == 'edit-script':
             if args.replace is not None:
@@ -149,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             show_gui(modes[args.command], getattr(args, "files", None))
             return 0
         if args.command == "convert":
-            outputs = [convert(path, args.to, args.out_dir) for path in args.files]
+            outputs = convert_batch(args.files, args.to, args.out_dir)
         elif args.command == "merge":
             outputs = [merge_pdfs(args.files, args.out_dir)]
         elif args.command == "split":
@@ -166,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
             notify("DocForge: готово", f"Обработано: {len(outputs)}; результат: {outputs[-1].name}")
         return 0
     except (ConversionError, OSError, ValueError) as exc:
+        if isinstance(exc, BatchConversionError):
+            for output in exc.outputs:
+                print(output)
         print(f"Ошибка DocForge: {exc}", file=sys.stderr)
         if getattr(args, "notify", False):
             notify("DocForge: ошибка", str(exc))

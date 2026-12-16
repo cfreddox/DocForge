@@ -1,4 +1,4 @@
-"""Office document rendering without LibreOffice / Microsoft Office.
+"""Offline office document rendering.
 
 Preferred: office2pdf-python (Apache-2.0, Rust engine, wheels for Win/Linux).
 Built-in fallback: PyMuPDF + Pandoc/openpyxl/python-pptx. Fallback output is
@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import html
 import importlib.util
-import io
 import logging
-import math
 import re
 import tempfile
 from pathlib import Path
@@ -90,8 +88,9 @@ def _fallback_docx(source: Path, destination: Path) -> None:
     command = ['pandoc', str(source), '-f', 'docx', '-t', 'html5',
                '--standalone', '--embed-resources', '--wrap=none']
     try:
-        proc = subprocess.run(command, capture_output=True, text=True,
-                              timeout=180, check=False, cwd=str(source.parent))
+        proc = subprocess.run(command, capture_output=True, encoding='utf-8', errors='replace',
+                              timeout=180, check=False, cwd=str(source.parent),
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise NativeOfficeError('Для резервного DOCX-рендера нужен Pandoc') from exc
     if proc.returncode:
@@ -104,7 +103,6 @@ def _fallback_pptx(source: Path, destination: Path) -> None:
     import pymupdf as fitz
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
-    from pptx.dml.color import RGBColor
     prs = Presentation(str(source))
     sx = 72 / 914400
     width, height = prs.slide_width*sx, prs.slide_height*sx
@@ -216,9 +214,8 @@ def _fallback_xlsx(source: Path, destination: Path) -> None:
                     for j in range(rg.min_col,rg.max_col+1):
                         if (i,j)!=(rg.min_row,rg.min_col): merged[(i,j)]=None
             rows = []
-            # Skip excessive blank XLSX tail; retain structurally populated cells.
-            lastrow = min(sheet.max_row, 3000)
-            lastcol = min(sheet.max_column, 48)
+            lastrow = sheet.max_row
+            lastcol = sheet.max_column
             for row in sheet.iter_rows(min_row=1,max_row=lastrow,max_col=lastcol):
                 cells = []
                 for cell in row:
@@ -253,6 +250,31 @@ def _fallback_xlsx(source: Path, destination: Path) -> None:
     _validate_pdf(destination)
 
 
+def needs_recalculation(source: Path, *, active_only: bool = False) -> bool:
+    """Detect formula cells with missing results without expanding sparse sheets."""
+    from contextlib import closing
+    from xml.etree import ElementTree
+    from zipfile import ZipFile
+    from openpyxl import load_workbook
+
+    with closing(load_workbook(source, read_only=True)) as book, ZipFile(source) as archive:
+        sheets = [book.active] if active_only else book.worksheets
+        for sheet in sheets:
+            if sheet.sheet_state != 'visible':
+                continue
+            # The read-only sheet's archive part follows the workbook relationships.
+            with archive.open(sheet._worksheet_path) as xml:
+                for _, node in ElementTree.iterparse(xml):
+                    if node.tag.endswith('}c'):
+                        formula = node.find('{*}f')
+                        if formula is not None and node.get('t') != 'str' and not node.findtext('{*}v'):
+                            return True
+                        node.clear()
+                    elif node.tag.endswith('}row'):
+                        node.clear()
+    return False
+
+
 def _xlsx_visible_text_sample(source: Path, *, limit: int = 12) -> list[str]:
     """Small, deterministic spot check of visible worksheet labels.
 
@@ -266,8 +288,8 @@ def _xlsx_visible_text_sample(source: Path, *, limit: int = 12) -> list[str]:
         for sheet in book:
             if sheet.sheet_state != 'visible':
                 continue
-            for row in sheet.iter_rows(min_row=1, max_row=min(sheet.max_row, 40),
-                                       max_col=min(sheet.max_column, 16), values_only=True):
+            for row in sheet.iter_rows(min_row=1, max_row=min(sheet.max_row or 40, 40),
+                                       max_col=min(sheet.max_column or 16, 16), values_only=True):
                 for cell in row:
                     if isinstance(cell, str) and len(cell.strip()) >= 4:
                         samples.append(' '.join(cell.split()))
@@ -286,7 +308,9 @@ def _xlsx_text_check(source: Path, destination: Path) -> bool:
         return True  # numeric-only sheets are checked by successful PDF render
     with pymupdf.open(destination) as pdf:
         extracted = ' '.join(' '.join(page.get_text().split()) for page in pdf)
-    return any(label.casefold() in extracted.casefold() for label in samples)
+    # Rendering can split a label at any character at a wrapped column boundary.
+    compact = ''.join(extracted.split()).casefold()
+    return all(''.join(label.split()).casefold() in compact for label in samples)
 
 
 def office_to_pdf(source: Path, destination: Path, *, strict: bool = False) -> str:
@@ -299,26 +323,53 @@ def office_to_pdf(source: Path, destination: Path, *, strict: bool = False) -> s
     fmt = source.suffix.lower()
     if fmt not in {'.docx', '.pptx', '.xlsx'}:
         raise NativeOfficeError('Нативный экспорт доступен для DOCX, PPTX и XLSX')
+    if fmt == '.xlsx' and needs_recalculation(source):
+        from .word_layout import recalculate_workbook, render_layout_pdf
+        if not strict:
+            engine = render_layout_pdf(source, destination)
+            if engine and _xlsx_text_check(source, destination):
+                return engine
+            # Calc can clip a heading at the next occupied column. Preserve its
+            # calculated values while allowing the portable renderer to wrap it.
+            if engine:
+                with tempfile.TemporaryDirectory(prefix='docforge-calc-') as tmp:
+                    refreshed = recalculate_workbook(source, Path(tmp))
+                    if refreshed and not needs_recalculation(refreshed):
+                        return _render_office(refreshed, destination, strict=False)
+        raise NativeOfficeError('В книге есть формулы без результатов. Пересчитайте и сохраните её '
+                                'в Excel или установите LibreOffice Calc для экспорта в PDF.')
+    if fmt == '.docx' and not strict:
+        from .word_layout import has_tables, render_layout_pdf
+        from zipfile import BadZipFile
+        from xml.etree.ElementTree import ParseError
+        try:
+            if has_tables(source) or not preferred_available():
+                engine = render_layout_pdf(source, destination)
+                if engine:
+                    return engine
+        except (BadZipFile, ParseError, KeyError) as exc:
+            raise NativeOfficeError('Не удалось прочитать структуру документа Word') from exc
+    return _render_office(source, destination, strict=strict)
+
+
+def _render_office(source: Path, destination: Path, *, strict: bool) -> str:
+    fmt = source.suffix.lower()
     if preferred_available():
         try:
             _office2pdf(source, destination)
         except Exception as exc:
             destination.unlink(missing_ok=True)
-            raise NativeOfficeError(f'office2pdf не смог преобразовать документ: {exc}') from exc
-        if fmt != '.xlsx' or _xlsx_text_check(source, destination):
-            return 'office2pdf'
-        # Some Windows native font fallbacks render workbook labels into PDF
-        # without searchable Unicode mappings. Never pass an unverifiable PDF
-        # silently as a successful conversion. Re-render the table using our
-        # documented simplified engine and verify the source labels are present.
-        LOG.warning('XLSX text layer is missing workbook labels; using validated simplified renderer')
-        with tempfile.TemporaryDirectory(prefix='docforge-xlsx-verify-') as tmp:
-            fallback = Path(tmp) / 'checked.pdf'
-            _fallback_xlsx(source, fallback)
-            if not _xlsx_text_check(source, fallback):
+            if strict:
+                raise NativeOfficeError(f'office2pdf не смог преобразовать документ: {exc}') from exc
+            LOG.warning('office2pdf: %s', exc)
+        else:
+            if fmt != '.xlsx' or _xlsx_text_check(source, destination):
+                return 'office2pdf'
+            LOG.warning('Проверка текста XLSX не прошла, выполняется повторный экспорт')
+            _fallback_xlsx(source, destination)
+            if not _xlsx_text_check(source, destination):
                 raise NativeOfficeError('Нельзя подтвердить наличие текста XLSX в результате PDF')
-            fallback.replace(destination)
-        return 'simplified-verified'
+            return 'simplified-verified'
     elif strict:
         raise NativeOfficeError('Точный движок office2pdf не установлен')
     if fmt == '.docx':

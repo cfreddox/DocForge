@@ -89,7 +89,8 @@ def inspect_markdown(source: Path) -> MarkdownResources:
     root = source.resolve().parent
     process = subprocess.run(
         ['pandoc', str(source), '-f', 'gfm', '-t', 'json'],
-        text=True, capture_output=True, errors='replace', timeout=45, check=False,
+        encoding='utf-8', capture_output=True, errors='replace', timeout=45, check=False,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         cwd=str(root),
     )
     if process.returncode:
